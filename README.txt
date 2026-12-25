@@ -3,8 +3,15 @@ Since Mid December 2026 i got his Project and until now i'm "Working" on this pr
 This tool already supports my things than the Older version from gc.
 Clear sign this was made with Chatgpt 6.3 Astra. :3 
 
-It supports
-A Blender plugin that supports
+What’s included:
+
+GSSAR Zif, Zig Viewer
+- Plays Animations
+- Shows Visual meshes, Collision, Waypoints, Logic
+- Importing, Exporting .Blend Files
+- Unity Export (Was never tested) 
+
+Blender plugin that supports:
 
 - Export Import Zig, Zif Files.
 - Waypoints, Checkpoints and Waypoint Physics
