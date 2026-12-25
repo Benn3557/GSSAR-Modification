@@ -1,14 +1,23 @@
-GSSAR | Release 1 | Modified edition of the original GSSAR
+GSSAR was firstly created by TomKannenberg but was stopped working on in Early 2026.
+Since Mid December 2026 i got his Project and until now i'm "Working" on this project.
+This tool already supports my things than the Older version from gc.
+Clear sign this was made with Chatgpt 6.3 Astra. :3 
 
-Windows x64 build
-Install Visual Studio with Desktop development with C++, CMake, Ninja,
-vcpkg and .NET Framework 4.8. Set VCPKG_ROOT if using standalone vcpkg.
-Run Build.cmd from this folder. The first build needs internet access for
-glad, glfw3 and zlib. Outputs are build/GSSAR.exe and build/GSSAR-Blender.zip.
-Run BuildClips.cmd for GSSARClips.exe. Put the original gssar_probe.exe
-from the Windows release next to GSSARClips.exe for animation extraction.
-This external helper is distributed as a binary in the Windows release.
-Keep the Python modules beside GSSAR.exe for Blender integration.
+It supports
+A Blender plugin that supports
 
-The C++ dependencies are included under deps and track. See their licenses.
-Internal gassar_pc identifiers remain compatible with existing Blender data.
+- Export Import Zig, Zif Files.
+- Waypoints, Checkpoints and Waypoint Physics
+- Custom Skyboxes
+- Cpu Intelligent (Beta)
+- TSO Customization (Beta)
+- Baked or Real Time Shadows and Lightning
+- Custom Grand Prix
+- Race Objects like Boost pads, item boxes
+- Surfaces like Road, Barrier's, Sand etc
+- 32-Bit Collision (Beta)
+
+(Still in Work)
+- Particle
+- Animation's
+- Better Shadows
