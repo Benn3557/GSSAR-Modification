@@ -439,7 +439,7 @@ bool ReadQuantizedAnim(AnimClip& clip, std::uint8_t const* data, std::size_t siz
 
 // rotDim: floats per rotation value - 4 (xyzw) for type 4, 3 (xyz, w rebuilt) where a quantized clip stores only xyz.
 // PC type 1 stores a cubic coefficient vector per component and key interval.
-bool DecodeCameraCurves(AnimClip& a)
+bool DecodeCubicCurves(AnimClip& a)
 {
     if(a.Bones<=0 || a.Bones>256 || a.Frames<=0 || a.Frames>20000 ||
        a.BindTrs.size()<10ull*a.Bones || a.Masks.size()*8<a.Bones) return false;
@@ -772,15 +772,19 @@ void LoadForests(SifChunkInfo const& chunk, std::span<const std::uint8_t> gpu, T
                                     if (moves) ++clip.MovingBones;
                                 }
                         }
-                        else if (a.Type==1 && !tree->Cameras.empty() && DecodeCameraCurves(clip))
+                        else if (a.Type==1 && DecodeCubicCurves(clip))
+                        {
                             clip.Decoded=true;
+                            for(int b=0;b<clip.Bones;++b)
+                                if((clip.Masks[b/8]>>(4*(b%8)))&7) ++clip.MovingBones;
+                        }
                         else if (a.Type == 1)
                         {
                             bool boneChannels = false;
                             std::uint32_t m = clip.Masks.empty() ? 0u : clip.Masks[0];
                             for (int bn = 0; bn < clip.Bones && bn < 8; ++bn)
                                 if ((m >> (bn * 4)) & 0xF) boneChannels = true;
-                            clip.Note = boneChannels ? "type 1 bone channels - no decoder yet"
+                            clip.Note = boneChannels ? "type 1 channel layout could not be decoded"
                                       : clip.UvBones > 0 && !clip.Streams.empty() ? "texture (UV) animation only - not visible in the untextured viewport"
                                                                                   : "empty - this animation has no channels";
                         }

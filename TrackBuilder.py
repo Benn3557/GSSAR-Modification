@@ -523,8 +523,9 @@ def opacity_factors(mesh,slots,mats,faces,loops):
     return result
 
 
-def read_mesh(obj, deps, with_tints=False,neutral=None,normal_out=None,opacity_out=None,paint_out=None):
-    evaluated=obj.evaluated_get(deps)
+def read_mesh(obj, deps, with_tints=False,neutral=None,normal_out=None,opacity_out=None,paint_out=None,local_space=False):
+    weighted=local_space and any(m.type=='ARMATURE' and m.show_viewport and m.object for m in obj.modifiers)
+    evaluated=obj if weighted else obj.evaluated_get(deps)
     mesh=evaluated.to_mesh()
     try:
         if not mesh or not len(mesh.polygons):
@@ -541,7 +542,7 @@ def read_mesh(obj, deps, with_tints=False,neutral=None,normal_out=None,opacity_o
             paint_out.append(values[ids])
         co=np.empty((len(mesh.vertices),3),'f')
         mesh.vertices.foreach_get('co',co.ravel())
-        matrix=np.array(evaluated.matrix_world)
+        matrix=np.eye(4) if local_space else np.array(evaluated.matrix_world)
         xyz=game_coords(co @ matrix[:3,:3].T + matrix[:3,3])
         if not np.isfinite(xyz).all():raise ValueError(f'{obj.name}: invalid coordinates')
         faces=np.empty((len(mesh.loop_triangles),3),'i')
@@ -1371,7 +1372,12 @@ def collect_course(context,route_only=False,collision_mode=None):
     main,resampled=prepare_route(game_coords(points),scene.gassar_auto_route,notes)
     if not resampled and len(points)>600 and length/len(points)<6:
         notes.append(f'Dense route ({len(points)} waypoints, {length/len(points):.2f} units apart). Run Auto Space Waypoints after scaling.')
-    if bpy.data.actions:notes.append('Standalone PC meshes are static. Export Course Source to retain all Blender actions.')
+    from . import scenery
+    motion,shots=({},[]) if route_only else scenery.bake(context)
+    fixed=scenery.fixed_geometry(context)
+    if fixed and not scene.gassar_route_collision:
+        notes.append('Collision frozen at each Auto start frame for '+', '.join(fixed))
+    if motion:notes.append(f'Animated scenery: {len(motion)} objects. Road collision and shadows stay static.')
     deps=context.evaluated_depsgraph_get()
     for obj in scene.objects:
         role=obj.get('gassar_role','VISUAL')
@@ -1402,20 +1408,22 @@ def collect_course(context,route_only=False,collision_mode=None):
         else:
             xyz,faces,uv,mats,names,tints=read_mesh(obj,deps,with_tints=True,neutral=neutral,paint_out=paint,
                 normal_out=shading if scene.gassar_source_normals and role!='SKY' else None,
-                opacity_out=opacity if scene.gassar_opacity and role!='SKY' else None)
+                opacity_out=opacity if scene.gassar_opacity and role!='SKY' else None,local_space=obj.name in motion)
+        surface_xyz,surface_faces,surface_paint=fixed.get(obj.name,(xyz,faces,paint))
         if role in GROUND_PRESETS or role=='COLLISION':
-            a,b,c=xyz[faces].transpose(1,0,2)
+            a,b,c=surface_xyz[surface_faces].transpose(1,0,2)
             normals=np.cross(b-a,c-a)
             area=np.linalg.norm(normals,axis=1).sum()
             # Correct a consistently upside-down road, never reorient mixed walls.
             if area and normals[:,1].sum() < -.9*area:
                 faces=faces[:,::-1]
+                surface_faces=surface_faces[:,::-1]
                 if uv is not None:uv=uv[:,::-1]
                 if tints is not None:tints=tints[:,::-1]
                 if shading:shading[0]=-shading[0][:,::-1]
                 opacity={i:(scale,a[:,::-1]) for i,(scale,a) in opacity.items()}
                 notes.append('Flipped downward road '+obj.name)
-        CourseTools.append_collision(collision,role,xyz,faces,paint,proxy is not None and obj!=proxy)
+        CourseTools.append_collision(collision,role,surface_xyz,surface_faces,surface_paint,proxy is not None and obj!=proxy)
         if route_only or obj==proxy:continue
         alpha=None
         if opacity:
@@ -1471,6 +1479,13 @@ def collect_course(context,route_only=False,collision_mode=None):
                            alpha=alpha.tobytes().hex() if alpha is not None else None,blend_slots=list(opacity),
                            uv=None if uv is None else uv.tolist(),material_indices=mats.tolist(),
                            materials=names or [''],solid_dxt1_blocks=colors))
+        if obj.name in motion:
+            meshes[-1].update(motion[obj.name],cast_shadow=False)
+            if motion[obj.name].get('collision_mode')=='PLATFORM':
+                clips=motion[obj.name].get('clips') or [motion[obj.name]]
+                poses=np.vstack([clip['motion'] for clip in clips])
+                if np.any(np.ptp(poses[:,[0,2]],axis=0)>1e-4):
+                    notes.append(obj.name+': Rideable Platform moves horizontally. Cars will not be carried sideways.')
     branch=alternate_route(context,main)
     if getattr(scene,'gassar_route_collision',False):
         resets=[item for item in collision if item[0]=='RESET']
@@ -1588,11 +1603,23 @@ def collect_course(context,route_only=False,collision_mode=None):
             colors=np.frombuffer(bytes.fromhex(mesh['tints']),'u1').reshape(-1,3,3).copy()
             colors[mask]=np.rint(145+.35*colors[mask])
             mesh['tints']=colors.tobytes().hex()
-    if scene.gassar_native_shadows and scene.gassar_shadow_proxy:
-        course['shadow_proxy']=shadow_proxy(course,manual_casters)
+    if (motion and scene.gassar_native_shadows and not manual_casters and
+        not any(m.get('cast_shadow',True) and m['role'] not in ('SKY','COLLISION','WALL_COLLISION','RESET')
+                for m in course['meshes'])):
+        course['native_shadows']=False
+        notes.append('No static shadow casters remain. Skipped the shadow forest.')
+    elif scene.gassar_native_shadows and scene.gassar_shadow_proxy:
+        if (motion and not manual_casters and not any(m.get('cast_shadow',True) and
+                m['role'] not in GROUND_PRESETS and m['role'] not in ('SKY','COLLISION','WALL_COLLISION','RESET')
+                for m in course['meshes'])):
+            notes.append('Only static ground remains for shadows. Using its full mesh.')
+        else:course['shadow_proxy']=shadow_proxy(course,manual_casters)
     elif manual_casters:
         course['manual_casters']=shadow_proxy(course,manual_casters,automatic=False)
     collect(course,scene)
+    from . import particles
+    particles.collect(course,scene)
+    if shots:course['intro_shots']=shots
     angle=getattr(scene,'gassar_wall_angle',0.)
     if angle and not wide:
         payload,changed=bias_wall_normals(payload,race_segments(course),angle)
@@ -1940,7 +1967,7 @@ def clean_road_draws(course):
     def covers(samples,tree):
         return all(tree.find_nearest(Vector(p),.1)[0] is not None for p in samples)
     for m in sorted(course['meshes'],key=lambda x:-len(x['triangles'])):
-        if m['role']!='ROAD' or len(m['materials'])!=1 or not m['materials'][0]:continue
+        if m.get('motion') or m['role']!='ROAD' or len(m['materials'])!=1 or not m['materials'][0]:continue
         v=np.asarray(m['vertices'])
         faces=np.asarray(m['triangles'])
         a,b,c=v[faces].transpose(1,0,2)

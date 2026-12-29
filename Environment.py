@@ -99,14 +99,24 @@ def collect(course,scene):
             if mesh['role']=='POOL':
                 mesh['subdivide']=scene.gassar_pool_subdivide
                 mesh['tile_size']=scene.gassar_pool_tile
-    root=Path(bpy.path.abspath(scene.gassar_environment)).parent
-    read_project(course,root,water,sky,lighting,False,scene.gassar_pool_ripples)
+    from . import sources
+    source=sources.resolve(scene,True)
+    if not source and water=={'POOL'} and not sky and not lighting:
+        standalone_pool(course,scene.gassar_pool_ripples)
+    else:
+        read_project(course,source or sources.require(scene,True),water,sky,lighting,False,scene.gassar_pool_ripples)
+    if 'POOL' in water:
+        key='PC:POOL_REFLECTRIGHT.TGA'
+        course['textures'][key]=styled_pool(scene,bytes.fromhex(course['textures'][key])).hex()
+        if scene.gassar_pool_capture:
+            course['notes'].append('Custom pool reflection from '+scene.gassar_pool_capture.name)
 
 
 def read_project(course,root,water,sky,lighting,dark,ripples=1):
     from . import BlenderBridge as bridge
     title='House of the Dead Easy' if dark else 'Seaside Hill Easy'
-    if not (root/'scene.bin').is_file():
+    direct=root.is_file() and not dark
+    if not direct and not (root/'scene.bin').is_file():
         raise ValueError('Choose Scene.blend from a '+title+' GassarStudio project')
     pair=bridge.Pair(root)
     if lighting:
@@ -127,12 +137,13 @@ def read_project(course,root,water,sky,lighting,dark,ripples=1):
     if not (water or sky):return
     if sky and any(m['role']=='SKY' for m in course['meshes']):
         raise ValueError('Choose either a custom Sky mesh or the '+title+' sky')
-    source=bridge.parse(root/'scene.bin')
+    source=None if direct else bridge.parse(root/'scene.bin')
     base=next((x[1] for x in pair.forests() if x[0]=='track.Forest'),None)
     if base is None:raise ValueError('Missing track.Forest in environment source')
     def ints(off,n=1):
         return struct.unpack_from('<%dI'%n,pair.raw[0],base+off)
-    textures={name:dds for name,dds in source.textures}
+    textures={} if direct else dict(source.textures)
+    gpu=4+next(x[2] for x in pair.forests() if x[0]=='track.Forest')
     profiles=course.setdefault('environment',{})
     for role,material,stride,flags,names in (
         ('POOL','Pool',36,0x1ab,['WATER_NORMAL2','WATER_NORMAL','POOL_REFLECTRIGHT']),
@@ -144,8 +155,11 @@ def read_project(course,root,water,sky,lighting,dark,ripples=1):
         dome=role.startswith('Sky')
         if dome and dark!=role.startswith('SkyHOD'):continue
         if not (sky if dome else role in water):continue
-        p=next((p for p in source.parts if p.mat==material and p.stride==stride and
-                p.tex>=0 and source.textures[p.tex][0]==names[0]+'.TGA'),None)
+        if direct:
+            p=pc_part(pair,gpu,ints,role,stride)
+        else:
+            p=next((p for p in source.parts if p.mat==material and p.stride==stride and
+                    p.tex>=0 and source.textures[p.tex][0]==names[0]+'.TGA'),None)
         if p is None or p.address is None:raise ValueError('Use a current '+title+' project for '+role)
         prim=ints(p.address+128,10)
         m=ints(prim[2],32)
@@ -158,6 +172,7 @@ def read_project(course,root,water,sky,lighting,dark,ripples=1):
             dds=textures.get(label,b'')
             mode,res=ints(ptr,2)
             at=base+ints(res)[0]
+            if direct:dds=pc_texture(pair.raw[1],gpu+ints(res,3)[2])
             if not dds.startswith(b'DDS ') or not pair.raw[0].startswith(label.encode()+b'\0',at):
                 raise ValueError('Missing original PC texture '+label)
             key='PC:'+label
@@ -254,3 +269,223 @@ def write(cpu,gpu,resources,course,role,rows,stream):
     if ocean:buf[:,36:].view('<f2')[:]=rows[:,6:8]/3
     cpu.put(stream,'10I',decl,0,0,stride,len(rows),gpu.add(buf.tobytes()),0,0,0,27 if dark else 19 if dome else 287)
     return mat
+
+# DDS face order +X,-X,+Y,-Y,+Z,-Z, converted from PC to Blender space.
+def capture_pool(context):
+    import bpy
+    from mathutils.bvhtree import BVHTree
+    from .scenery import visual
+    from .CourseTexture import surface_color
+    deps=context.evaluated_depsgraph_get()
+    vertices=[]
+    triangles=[]
+    coords=[]
+    slots=[]
+    materials=[]
+    for obj in context.visible_objects:
+        if obj.type!='MESH' or obj.hide_render or not visual(obj) or obj.get('gassar_path'):continue
+        evaluated=obj.evaluated_get(deps)
+        mesh=evaluated.data
+        if not mesh.loop_triangles:continue
+        start=len(vertices)
+        vertices.extend(evaluated.matrix_world@v.co for v in mesh.vertices)
+        uv=mesh.uv_layers.active
+        base=len(materials)
+        materials.extend([slot.material for slot in evaluated.material_slots] or [None])
+        for tri in mesh.loop_triangles:
+            triangles.append(tuple(start+i for i in tri.vertices))
+            slots.append(min(base+tri.material_index,len(materials)-1))
+            coords.append([uv.data[i].uv[:] for i in tri.loops] if uv else [(0,0)]*3)
+    if not triangles:raise ValueError('No visible track meshes to capture.')
+    tree=BVHTree.FromPolygons(vertices,triangles,all_triangles=True)
+    origin=context.scene.cursor.location.copy()
+    y,x=np.mgrid[:256,:256]
+    u,v=(x+.5)/128-1,(y+.5)/128-1
+    w=np.ones_like(u)
+    axes=[(w,-v,-u),(-w,-v,u),(u,w,v),(u,-w,-v),(u,-v,w),(-u,-v,-w)]
+    rays=np.concatenate([np.stack((a,-c,b),axis=-1).reshape(-1,3) for a,b,c in axes])
+    rays/=np.linalg.norm(rays,axis=1)[:,None]
+    # Simple daylight sky and dark ground for rays that miss the course.
+    rgb=np.array([.78,.91,1])+np.maximum(rays[:,2:],0)*[-.68,-.46,-.08]
+    rgb[rays[:,2]<0]=[.06,.12,.15]
+    ids=np.full(len(rays),-1,dtype=int)
+    dist=np.empty(len(rays))
+    for j,direction in enumerate(rays.tolist()):
+        _,_,i,t=tree.ray_cast(origin,direction)
+        if i is not None:ids[j],dist[j]=i,t
+    hits=np.flatnonzero(ids>=0)
+    if not len(hits):raise ValueError('No scenery visible from the 3D cursor.')
+    xyz=np.asarray(vertices)
+    faces=np.asarray(triangles)
+    uv=np.asarray(coords)
+    indices=np.asarray(slots)[ids[hits]]
+    for slot in np.unique(indices):
+        pixels=hits[indices==slot]
+        mat=materials[slot]
+        image,color=surface_color(mat) if mat else (None,None)
+        rgb[pixels]=color[:3] if color is not None else mat.diffuse_color[:3] if mat else [.4]*3
+        if not image or not all(image.size):continue
+        width,height=image.size
+        buf=np.empty(width*height*4,'f')
+        image.pixels.foreach_get(buf)
+        idx=ids[pixels]
+        a,b,c=xyz[faces[idx]].transpose(1,0,2)
+        e,f=b-a,c-a
+        offset=np.array(origin)+rays[pixels]*dist[pixels,None]-a
+        normal=np.cross(e,f)
+        normal/=np.maximum((normal*normal).sum(1,keepdims=True),1e-30)
+        s=(np.cross(offset,f)*normal).sum(1,keepdims=True)
+        t=(np.cross(e,offset)*normal).sum(1,keepdims=True)
+        l,m,n=uv[idx].transpose(1,0,2)
+        ix,iy=np.floor((l+s*(m-l)+t*(n-l))*[width,height]).astype(int).T
+        rgb[pixels]=buf.reshape(height,width,4)[iy%height,ix%width,:3]
+    atlas=bpy.data.images.new('Pool reflection',1536,256,alpha=False)
+    rgba=np.ones((256,1536,4),'f')
+    rgba[:,:,:3]=rgb.reshape(6,256,256,3).transpose(1,0,2,3)[::-1].reshape(256,1536,3)
+    atlas.pixels.foreach_set(np.clip(rgba,0,1).ravel())
+    atlas.update()
+    atlas.pack()
+    context.scene.gassar_pool_capture=atlas
+
+
+def cube_pixels(dds):
+    """Decode the top BC1 level of each face into linear RGB, top row first."""
+    if len(dds)!=262352 or dds[84:88]!=b'DXT1' or struct.unpack_from('<I',dds,112)[0]!=0xfe00:
+        raise ValueError('Expected a 256 pixel BC1 pool cubemap with nine mip levels.')
+    data=np.ndarray((6,4096,2),'<u4',dds,128,strides=(43704,8,4)).reshape(-1,2)
+    a,b=data[:,0]&65535,data[:,0]>>16
+    def rgb(x):return np.stack((x>>11,(x>>5)&63,x&31),1).astype('f')/[31,63,31]
+    x,y=rgb(a),rgb(b)
+    palette=np.stack((x,y,(2*x+y)/3,(x+2*y)/3),axis=1)
+    mask=a<=b
+    palette[mask,2]=(x[mask]+y[mask])/2
+    palette[mask,3]=0
+    idx=(data[:,1,None]>>(2*np.arange(16,dtype=np.uint32)))&3
+    pixels=palette[np.arange(len(data))[:,None],idx]
+    pixels=pixels.reshape(6,64,64,4,4,3).transpose(0,1,3,2,4,5).reshape(6,256,256,3)
+    return np.where(pixels<=.04045,pixels/12.92,((pixels+.055)/1.055)**2.4).astype('f')
+
+
+def styled_pool(scene,template):
+    from .CourseTexture import encode_rgba
+    image=scene.gassar_pool_capture
+    strength=scene.gassar_pool_strength
+    saturation=scene.gassar_pool_saturation
+    if not scene.gassar_pool_lagoon and not image and strength==1 and saturation==1:return template
+    if image:
+        if tuple(image.size)!=(1536,256):raise ValueError('Capture a new pool reflection at the 3D cursor.')
+        pixels=np.empty(1536*256*4,'f')
+        image.pixels.foreach_get(pixels)
+        faces=np.stack(np.split(pixels.reshape(256,1536,4)[::-1,:,:3],6,axis=1))
+    else:faces=cube_pixels(template)
+    if saturation!=1:
+        grey=faces@np.array([.2126,.7152,.0722],dtype='f')
+        faces=np.clip(grey[...,None]+saturation*(faces-grey[...,None]),0,1)
+    if strength!=1:
+        faces=faces*strength+np.array(scene.gassar_pool_color,dtype='f')*(1-strength)
+    data=b''.join(bytes(encode_rgba(f,False,False,'Pool reflection'))[128:] for f in faces)
+    if len(data)!=262224:raise ValueError('Unexpected pool cubemap length.')
+    if scene.gassar_pool_lagoon:
+        # Tint both RGB565 endpoints of each DXT1 block across all mip levels.
+        blocks=np.frombuffer(data,'<u2').copy().reshape(-1,4)
+        colors=blocks[:,:2]
+        r,g,b=colors>>11,(colors>>5)&63,colors&31
+        colors[:]=((r//7)<<11)|((g*3//4+14)<<5)|(b*2//3+11)
+        # Equal endpoints put DXT1 in transparency mode. Select opaque index 0.
+        blocks[colors[:,0]==colors[:,1],2:]=0
+        data=blocks.tobytes()
+    return template[:128]+data
+
+
+def preview_pool(scene):
+    import bpy
+    from . import sources
+    course=dict(textures={},notes=[],meshes=[])
+    source=sources.resolve(scene,True)
+    if source:read_project(course,source,{'POOL'},False,False,False)
+    else:standalone_pool(course,1)
+    faces=cube_pixels(styled_pool(scene,bytes.fromhex(course['textures']['PC:POOL_REFLECTRIGHT.TGA'])))
+    rgba=np.ones((512,768,4),'f')
+    rgba[:,:,:3]=faces.reshape(2,3,256,256,3).transpose(0,2,1,3,4).reshape(512,768,3)[::-1]
+    img=next((i for i in bpy.data.images if i.get('gssar_pool_preview') and
+              i!=scene.gassar_pool_capture and tuple(i.size)==(768,512)),None)
+    if img is None:
+        img=bpy.data.images.new('Pool preview (+X -X +Y / -Y +Z -Z)',768,512,alpha=False)
+        img['gssar_pool_preview']=True
+    img.pixels.foreach_set(rgba.ravel())
+    img.update()
+    return img
+
+
+def pc_part(pair,gpu,ints,role,stride):
+    """Primitive offsets relative to track.Forest in the hash-verified PC ZIF."""
+    from types import SimpleNamespace
+    address={'POOL':2782720,'OCEAN':18976,'Sky2':3337264,'Sky3':3336816}[role]
+    part=SimpleNamespace(address=address)
+    prim=ints(address+128,10)
+    stream=ints(prim[6],6)
+    if stream[3]!=stride:raise ValueError('Unexpected PC vertex format for '+role)
+    if role.startswith('Sky'):
+        raw=pair.raw[1]
+        pos=gpu+stream[5]
+        part.v=np.ndarray((stream[4],3),'<f4',raw,pos,strides=(stride,4))
+        part.uv=np.ndarray((stream[4],2),'<f2',raw,pos+20,strides=(stride,2)).astype('f')
+        part.uv[:,1]=1-part.uv[:,1]
+        part.faces=np.frombuffer(raw,'<u2',prim[3],gpu+prim[4]).reshape(-1,3)
+    return part
+
+
+def pc_texture(raw,pos):
+    header=raw[pos:pos+128]
+    if not header.startswith(b'DDS '):raise ValueError('Missing PC texture header')
+    h,w,_,_,levels=struct.unpack_from('<5I',header,12)
+    cube=struct.unpack_from('<I',header,112)[0]&512
+    fmt=header[84:88]
+    size=0
+    for _ in range(levels):
+        size+=w*h*4 if fmt==bytes(4) else ((w+3)//4)*((h+3)//4)*(8 if fmt==b'DXT1' else 16)
+        h,w=max(1,h//2),max(1,w//2)
+    return raw[pos:pos+128+size*(6 if cube else 1)]
+
+
+def standalone_pool(course,strength):
+    """PC pool shader layout with locally generated water textures."""
+    from .CourseTexture import encode_rgba
+    profile=dict(name='Pool',flags=0x1ab,key=1825364314,stride=36,keys=(1402183171,2469118925),
+        params=[1073741824,0,1051293909,1051293909,1065353216,1062857102,1041227579,
+                1041227579,1041227579,1056825693,1056825693,1056825693,1109623046,1063134597],
+        layers=[[17063958,17129514,218390528],[102],[],[],[811158],[286737,17653761]],
+        settings=[286720,0,3145728,256,0,0,0,0,0,655360,0,0],
+        bindings=[(405,'WATER_NORMAL2.TGA'),(405,'WATER_NORMAL.TGA'),(128,'POOL_REFLECTRIGHT.TGA')])
+    course.setdefault('environment',{})['POOL']=profile
+    def header(cube):
+        n=256 if cube else 512
+        d=bytearray(128)
+        struct.pack_into('<4s7I',d,0,b'DDS ',124,0xa1007,n,n,n*n//2 if cube else n*n,0,n.bit_length())
+        struct.pack_into('<II4s',d,76,32,4,b'DXT1' if cube else b'DXT5')
+        struct.pack_into('<II',d,108,0x401008,0xfe00 if cube else 0)
+        return d
+    for i,(_,name) in enumerate(profile['bindings'][:2]):
+        # Periodic slopes in BC3 alpha and green, one average per block.
+        d=header(False)
+        for level in range(10):
+            n=max(1,128>>level)
+            y,x=(np.indices((n,n))+.5)*(2*np.pi/n)
+            amp=strength*min(1,n/16)
+            a=128+np.rint(amp*(25*np.cos((3+i)*x+2*y)+12*np.cos(x-7*y)))
+            g=32+np.rint(amp*(4*np.cos((3+i)*x+2*y)-5*np.cos(x-7*y)))
+            blocks=np.zeros((n,n,16),dtype='u1')
+            blocks[:,:,:2]=a[:,:,None]
+            blocks[:,:,8:12].view('<u2')[:]=((g.astype('<u2')<<5)|0xf81f)[:,:,None]
+            d.extend(blocks.tobytes())
+        course['textures']['PC:'+name]=d.hex()
+    cube=header(True)
+    y,x=(np.indices((256,256))+.5)/128-1
+    w=np.ones_like(y)
+    for v in (-y,-y,w,-w,-y,-y):
+        height=v/np.sqrt(1+x*x+y*y)
+        sky=np.clip(height[:,:,None],0,1)
+        rgb=np.where(height[:,:,None]<0,[.035,.13,.16],[.73,.91,1]+sky*[-.62,-.48,-.1])
+        cube.extend(encode_rgba(rgb.astype('f'),False,False,'Pool sky')[128:])
+    course['textures']['PC:POOL_REFLECTRIGHT.TGA']=cube.hex()
+    course['notes'].append('Pool uses generated ripples and a built-in sky unless a capture is selected.')

@@ -1,4 +1,4 @@
-"""Standalone PC static course serializer. All offsets are local to their owning block."""
+"""Standalone PC course serializer. All offsets are local to their owning block."""
 import struct
 import zlib
 from pathlib import Path
@@ -403,7 +403,14 @@ def batches(course):
                 key=(rows.shape,hashlib.sha256(rows.tobytes()).digest(),color_key)
                 if key in seen:continue
                 seen.add(key)
-                yield rows,color
+                if course.get('motion_slots') is not None:
+                    slots=course['motion_slots']
+                    weights=None
+                    if mesh.get('skin'):
+                        packed=np.frombuffer(bytes.fromhex(mesh['skin']['weights']),'u1').reshape(-1,8)
+                        weights=packed[faces[ids][valid]].reshape(-1,8)
+                    yield rows,color,slots.index(int(m)) if int(m) in slots else 255,weights
+                else:yield rows,color
 
 
 def diffuse_material(cpu,gpu,color,resources,sky=False,tinted=False,blend=False):
@@ -589,10 +596,179 @@ def local_casters(course):
             yield tri[ids].reshape(-1,rows.shape[1]),color
 
 
-def write_tree(cpu,gpu,resources,course,sky,shadow=False):
-    name=SKY_NAME if sky else TREE_NAME
+def motion_name(index):
+    return f'GSSAR_prop_{index:04d}'
+
+def animation(cpu,n,count,streams,scalar_count,uv=0):
+    # Type 1 uses a cubic per component and interval. A linear segment for
+    # every frame reproduces Blender's evaluated curves at the PC sample rate.
+    masks=[0]*(((count+uv)*4+scalar_count+31)//32)
+    keys=pack('HH',n,n)+np.arange(1,n+1,dtype='<u2').tobytes()
+    data=bytearray()
+    directory=bytearray()
+    for bit,values in sorted(streams.items()):
+        if not np.isfinite(values).all():raise ValueError('Nonfinite animation key')
+        masks[bit//32]|=1<<(bit%32)
+        if values.ndim==1:
+            directory.extend(pack('HH',n,len(values))+values.tobytes())
+            continue
+        directory.extend(keys)
+        coeff=np.zeros((*values.shape,4),dtype='<f4')
+        coeff[:,:,3]=values
+        coeff[:-1,:,2]=np.diff(values,axis=0)
+        data.extend(coeff.tobytes())
+    header=pack('6I',1,n,count,uv,scalar_count,0)+bytes(count*8)
+    ptr=cpu.add(header+pack(str(len(masks))+'I',*masks)+directory)
+    cpu.put(ptr+20,'I',cpu.add(data))
+    return ptr
+
+
+def write_skin(cpu,tree,branch,mesh,skin):
+    names=skin['names']
+    parents=skin['parents']
+    count=len(names)
+    children=[[] for _ in range(count+1)]
+    for i,parent in enumerate(parents,1):children[parent].append(i)
+    branches=[branch]
+    for name in names:
+        branches.append(cpu.add(pack('4h3I',0,-1,-1,0,name_hash(name),cpu.string(name),0),4))
+    for parent,ids in enumerate(children):
+        if ids:cpu.put(branches[parent]+2,'h',ids[0])
+        for i,k in enumerate(ids):
+            cpu.put(branches[k],'h',parent)
+            cpu.put(branches[k]+4,'h',ids[i+1] if i+1<len(ids) else -1)
+    bind=np.array([[0,0,0,0,0,0,1,1,1,1]]+skin['bind'],dtype='<f4')
+    ones=np.ones((count+1,1),dtype='<f4')
+    cpu.put(tree+8,'5I',count+1,cpu.pointers(branches),
+            cpu.add(np.hstack((bind[:,:3],ones)).tobytes()),cpu.add(bind[:,3:7].tobytes()),
+            cpu.add(np.hstack((bind[:,7:],ones)).tobytes()))
+    cpu.put(mesh+24,'3I',count,cpu.pointers(list(range(1,count+1))),
+            cpu.add(np.asarray(skin['inverse'],dtype='<f4').tobytes()))
+
+
+def attach_boxes(cpu,tree,branch,prop,index):
+    # All shapes are siblings under one animated root and one race locator.
+    points=np.asarray(prop['vertices'],dtype='<f4')
+    low,high=points.min(axis=0),points.max(axis=0)
+    base_half=(high-low)*.5
+    base_center=low+base_half
+    settings=[prop,*prop.get('extra_boxes',[])]
+    if len(settings)>32767:raise ValueError('Too many collision branches')
+    children=[]
+    shapes=[]
+    poses=[]
+    for i,box in enumerate(settings,1):
+        scale=np.asarray(box.get('box_scale',[1,1,1]),dtype='<f4')
+        offset=np.asarray(box.get('box_offset',[0,0,0]),dtype='<f4')
+        if scale.shape!=(3,) or offset.shape!=(3,):
+            raise ValueError(prop['name']+': expected three hitbox scale and offset values.')
+        center=base_center+offset
+        half=base_half*scale
+        radius=float(np.linalg.norm(half))
+        if prop.get('skin') or not np.isfinite(radius) or not np.isfinite(center).all() or min(half)<=0:
+            raise ValueError(f"{prop['name']}: hitbox {i} needs positive thickness on all axes.")
+        name=f'_collision_{index}' if i==1 else f'_collision_{index}_{i}'
+        sibling=i+1 if i<len(settings) else -1
+        children.append(cpu.add(pack('4h3I',0,-1,sibling,0,name_hash(name),cpu.string(name),0),4))
+        shapes.append(pack('24fIHHII',*np.eye(4).ravel(),*half,1,*center,radius,0x556f6d98,2,i,0,0))
+        poses.append(np.array([*center,0,0,0,1,1,1,1],dtype='<f4'))
+    count=len(children)+1
+    cpu.put(branch+2,'h',1)
+    positions=pack('4f',0,0,0,1)+b''.join(pack('4f',*pose[:3],1) for pose in poses)
+    cpu.put(tree+8,'5I',count,cpu.pointers([branch,*children]),cpu.add(positions),
+            cpu.add(pack('4f',0,0,0,1)*count),cpu.add(pack('4f',1,1,1,1)*count))
+    cpu.put(tree+32,'2I',len(shapes),cpu.pointers([cpu.add(shape) for shape in shapes]))
+    return poses
+
+
+def write_motion(cpu,tree,prop,boxes=()):
+    clips=prop.get('clips') or [dict(name='Auto',motion=prop['motion'])]
+    entries=bytearray()
+    seen=set()
+    uv_count=len(prop.get('uv_slots',[]))
+    count=1+len(prop.get('skin',{}).get('names',[]))+len(boxes)
+    for i,clip in enumerate(clips):
+        name=clip['name']
+        if not name or (not i and name!='Auto') or name_hash(name) in seen:
+            raise ValueError('Expected Auto followed by unique named clips on '+prop['name'])
+        seen.add(name_hash(name))
+        samples=np.asarray(clip['motion'],dtype='<f4')
+        n=len(samples)
+        if not (2<=n<=20000 and samples.shape==(n,10) and np.isfinite(samples).all()
+                and np.allclose(np.linalg.norm(samples[:,3:7],axis=1),1,atol=.0001)
+                and (samples[:,7:]>0).all()):raise ValueError('Invalid scenery animation')
+        streams={0:samples[:,:3],1:samples[:,3:7],2:samples[:,7:]}
+        if len(clip.get('bones',[]))!=count-1-len(boxes):raise ValueError('Missing prop bone tracks')
+        tracks=[np.tile(box,(n,1)) for box in boxes] if boxes else clip.get('bones',[])
+        for k,track in enumerate(tracks,1):
+            values=np.asarray(track,dtype='<f4')
+            if values.shape!=(n,10):raise ValueError('Inconsistent pose samples')
+            streams[4*k]=values[:,:3]
+            streams[4*k+1]=values[:,3:7]
+            streams[4*k+2]=values[:,7:]
+        uv=np.asarray(clip.get('uv',[]),dtype='<f4')
+        if uv_count:
+            if uv.shape!=(n,uv_count,5) or uv_count>255:raise ValueError('Invalid texture motion')
+            for j in range(uv_count):
+                streams[4*count+j*4]=uv[:,j,:2]
+                streams[4*count+1+j*4]=uv[:,j,2:3]
+                streams[4*count+2+j*4]=uv[:,j,3:]
+        if not i:
+            for slot,begin,end in [(16,0,3),(20,3,7),(24,7,10)]:
+                offset=struct.unpack_from('<I',cpu,tree+slot)[0]
+                cpu.put(offset,str(end-begin)+'f',*samples[0,begin:end])
+            if uv_count:
+                cpu.put(tree+28,'I',uv_count)
+                cpu.put(tree+72,'I',cpu.add(uv[0].tobytes()))
+        ptr=animation(cpu,n,count,streams,0,uv_count)
+        entries.extend(pack('3I',ptr,cpu.string(name),name_hash(name)))
+    cpu.put(tree+76,'2I',len(clips),cpu.add(entries,4))
+
+
+def camera_forest(shots):
+    # The game's scenic camera group contains one root and a lens per child.
+    cpu=Block(40)
+    name='CameraAnim_150'
+    tree,root=static_tree(cpu,name,False)
+    cpu.put(root+2,'h',1)
+    branches=[root]
+    lenses=[]
+    streams={}
+    p=bytearray(pack('4f',0,0,0,1))
+    q=bytearray(pack('4f',0,0,0,1))
+    count=1+len(shots)
+    n=len(shots[0]['motion'])
+    if count>8192 or not 2<=n<=20000:raise ValueError('Invalid intro size')
+    for i,shot in enumerate(shots,1):
+        data=np.asarray(shot['motion'],dtype='<f4')
+        fov=shot['fov']
+        if data.shape!=(n,7) or not 1<fov<175:raise ValueError('Invalid shot or horizontal field of view')
+        child='ScenicCam_'+str(i)
+        branches.append(cpu.add(pack('4h3I',0,-1,i+1 if i+1<count else -1,0,
+                             name_hash(child),cpu.string(child),0),4))
+        lenses.append(cpu.add(pack('iifIf',i,0,fov,0,fov),4))
+        streams[i*4]=data[:,:3]
+        streams[i*4+1]=data[:,3:]
+        p.extend(pack('4f',*data[0,:3],1))
+        q.extend(data[0,3:].tobytes())
+    cpu.put(tree+8,'5I',count,cpu.pointers(branches),cpu.add(p),cpu.add(q),cpu.add(pack('4f',1,1,1,1)*count))
+    cpu.put(tree+48,'2I',len(lenses),cpu.pointers(lenses))
+    ptr=animation(cpu,n,count,streams,0)
+    cpu.put(tree+76,'2I',1,cpu.add(pack('3I',ptr,cpu.string('Auto'),name_hash('Auto')),4))
+    names=cpu.pointers([name_hash(name)])
+    group=cpu.add(pack('6I',4259473942,1,names,2514232532,0,names),4)
+    cpu.put(0,'10I',1,36,0,group,2,group,0,group,0,tree)
+    cpu.extend(bytes(-len(cpu)%4096))
+    return cpu
+
+def write_tree(cpu,gpu,resources,course,sky,shadow=False,motion=None):
+    name=motion_name(motion) if motion is not None else SKY_NAME if sky else TREE_NAME
     tree,branch=static_tree(cpu,name)
-    if not sky and not shadow and course.get('daylight'):add_daylight(cpu,tree,branch,course.get('daylight_strength',1.))
+    if motion is not None:
+        prop=course['meshes'][0]
+        boxes=attach_boxes(cpu,tree,branch,prop,motion) if prop.get('moving_box') else ()
+        write_motion(cpu,tree,prop,boxes)
+    elif not sky and not shadow and course.get('daylight'):add_daylight(cpu,tree,branch,course.get('daylight_strength',1.))
     mesh=cpu.add(bytes(48))
     cpu.put(branch+20,'I',mesh)
     declaration=b''.join(pack('HH4B',*el) for el in
@@ -600,7 +776,12 @@ def write_tree(cpu,gpu,resources,course,sky,shadow=False):
     primitives=[]
     bounds=[]
     draws=local_casters(course) if shadow and course.get('local_shadows') else batches(course)
-    for rows,color in draws:
+    skin=course['meshes'][0].get('skin') if motion is not None else None
+    if skin:
+        declaration=declaration[:-8]+pack('HH4B',0,28,8,0,1,0)+pack('HH4B',0,32,5,0,2,0)+declaration[-8:]
+    if motion is not None:
+        draws=batches(dict(course,motion_slots=course['meshes'][0].get('uv_slots',[])))
+    for rows,color,*slot in draws:
         if shadow and course.get('shadow_grid') and color[84:88]!=b'DXT3':
             rows=cluster_caster(rows,course['shadow_grid'])
         if shadow:rows=offset_casters(rows,course.get('shadow_offset',0))
@@ -619,7 +800,10 @@ def write_tree(cpu,gpu,resources,course,sky,shadow=False):
             stream=cpu.add(bytes(STREAM_SIZE),4)
             decl=cpu.add(declaration,4)
             indices=gpu.add(np.arange(len(rows),dtype='<u2').tobytes())
-            cpu.put(stream,'10I',decl,0,0,28,len(rows),gpu.add(vertex_bytes(rows)),0,0,0,27)
+            data=vertex_bytes(rows)
+            if skin:
+                data=np.hstack((np.frombuffer(data,'u1').reshape(-1,28),slot[1])).tobytes()
+            cpu.put(stream,'10I',decl,0,0,36 if skin else 28,len(rows),gpu.add(data),0,0,0,539 if skin else 27)
             material=diffuse_material(cpu,gpu,color,resources,sky,rows.shape[1]>=11,rows.shape[1]==12)
         primitives.append(p)
         xyz=rows[:,:3]
@@ -631,11 +815,16 @@ def write_tree(cpu,gpu,resources,course,sky,shadow=False):
         cpu.put(p,'16f',1,0,0,0,0,1,0,0,0,0,1,0,*center,1)
         cpu.put(p+64,'8f',*extent,radius,*center,radius)
         cpu[p+96:p+128]=bytes([255])*8+bytes(2)+bytes([255])*22
+        if slot:cpu[p+96]=slot[0]
         cpu.put(p+128,"II",0xe5e8ee5f,0xf277fa5b)
         if shadow and color[84:88]!=b'DXT3':
             cpu[p+96:p+128]=bytes([255])*32
             cpu.put(p+128,'II',3175731469,3888415210)
-        cpu.put(p+136,'8I',material,len(rows),indices,0,stream,0xaa,1 if shadow else 2,0xffffffff)
+        cpu.put(p+136,'8I',material,len(rows),indices,0,stream,0xaa,1 if shadow or skin else 2,0xffffffff)
+        if skin:
+            cpu.put(p+128,'II',3857247839,4067949147)
+            cpu.put(material+4,'I',0x20012)
+            cpu.put(material+68,'I',0)
         if env:
             cpu.put(p+128,'II',*course['environment'][color]['keys'])
             cpu.put(p+156,'II',170 if sky else 120,4 if sky else 2)
@@ -644,6 +833,7 @@ def write_tree(cpu,gpu,resources,course,sky,shadow=False):
     table=cpu.pointers(primitives)
     cpu.put(mesh,'4f6I',*((lo+hi)/2),np.linalg.norm(hi-lo)/2+.01,len(primitives),table,
             0,mesh+40,table,cpu.string(name))
+    if skin:write_skin(cpu,tree,branch,mesh,skin)
     return tree
 
 
@@ -665,23 +855,81 @@ def caster_forest(course):
     return cpu,gpu
 
 
+def particle_tree(cpu,gpu,resources,course,p,index):
+    # PC static type 4 emitter. Use the same root numbering as the PVD list.
+    tree,root=static_tree(cpu,motion_name(index),False)
+    cpu.put(root+2,'h',1)
+    child=cpu.add(pack('4h3I',0,-1,-1,0,name_hash('SprayEmitter'),cpu.string('SprayEmitter'),0),4)
+    identity=pack('4f',0,0,0,1)
+    cpu.put(tree+8,'5I',2,cpu.pointers([root,child]),
+            cpu.add(pack('4f',*p['pos'],1)+identity),cpu.add(identity*2),
+            cpu.add(pack('8f',1,1,1,1,30,30,30,1)))
+    a=cpu.add(bytes(416))
+    cpu.put(tree+56,'2I',1,cpu.pointers([a]))
+    cpu.put(a,'II4fIf',1,4,0,0,p['life'],p['life'],p['limit'],0)
+    cpu.put(a+32,'6f',*p['direction'],0,p['spread'],100*p['speed'])
+    cpu.put(a+64,'2f',1,.01)
+    cpu.put(a+80,'If',0xffffffff,100)
+    cpu.put(a+100,'f',2*np.pi)
+    cpu.put(a+128,'ffII3f',2,p['spin'],0xffffffff,0,1,1,p['variation'])
+    cpu.put(a+164,'I',170)
+    # RGB and opacity ramp with a short fade in and a longer fade out.
+    rgb=sum(round(c**(1/2.2)*255)<<shift for c,shift in zip(p['color'],(16,8,0)))
+    t=np.linspace(0,1,128)
+    alpha=np.rint(255*p['opacity']*np.minimum(1,np.minimum(5*t,2*(1-t)))).astype('<u4')
+    tint=cpu.add(pack('I',24)+((alpha<<24)|rgb).astype('<u4').tobytes(),4)
+    width=cpu.add(pack('I',24)+((.75+.5*t)*p['size']).astype('<f4').tobytes(),4)
+    cpu.put(a+200,'7I',a+240,tint,width,width,0,a+240,a+384)
+    cpu.put(a+228,'If',0,p['rate'])
+    # Spray material, texture layer and BGRA sprite with the full mip chain.
+    cpu.put(a+244,'5I',18,0xdf6ee4bb,2,a+372,1)
+    cpu.put(a+284,'I',a+380)
+    cpu.put(a+320,'If',256,20)
+    cpu.put(a+340,'2I',2,327680)
+    cpu.put(a+356,'4IfII',1,a+368,cpu.string('WaterfallBaseSpray'),a+384,4,0,8193)
+    key=('particle',p['sprite'])
+    if key not in resources:
+        image=bytes.fromhex(course['particle_sprites'][p['sprite']])
+        if len(image)!=349652 or image[:4]!=b'DDS ':raise ValueError('Invalid particle sprite')
+        label=f'GSSAR_FX_{len(resources)}.TGA'
+        resources[key]=cpu.add(pack('4I',cpu.string(label),0,gpu.add(image),0))
+    cpu.put(a+384,'4If',133,resources[key],0,0,1)
+    return tree
+
+
 def forest(course):
     capacity=sum(len(m['materials']) for m in course['meshes'])
     capacity+=sum(len(p['bindings']) for p in course.get('environment',{}).values())
     has_sky=any(m['role']=='SKY' for m in course['meshes'])
-    offset=44 if has_sky else 40
+    animated=[m for m in course['meshes'] if m.get('motion')]
+    particles=course.get('particles',[])
+    capacity+=len(particles)
+    if len(animated)+len(particles)>4094:raise ValueError('Too many moving scenery objects')
+    offset=(44 if has_sky else 40)+4*(len(animated)+len(particles))
     cpu=Block(offset+4*capacity)
     gpu=Block(16)
     group=cpu.add(bytes(36 if has_sky else 24),4)
     resources={}
     roots=[]
     for sky in range(1+int(has_sky)):
-        subset=[m for m in course['meshes'] if (m['role']=='SKY')==bool(sky)]
-        roots.append(write_tree(cpu,gpu,resources,dict(course,meshes=subset),sky))
-    names=cpu.pointers([name_hash(TREE_NAME)])
-    cpu.put(group,'6I',2109233808,0,names,name_hash('g_common'),1,names)
+        subset=[m for m in course['meshes'] if (m['role']=='SKY')==bool(sky) and not m.get('motion')]
+        if not sky and animated and not any(m['role'] not in ('COLLISION','WALL_COLLISION','RESET') for m in subset):
+            tree,branch=static_tree(cpu,TREE_NAME,False)
+            if course.get('daylight'):add_daylight(cpu,tree,branch,course.get('daylight_strength',1.))
+            roots.append(tree)
+        else:roots.append(write_tree(cpu,gpu,resources,dict(course,meshes=subset),sky))
+    common=[name_hash(TREE_NAME)]
+    for i,mesh in enumerate(animated):
+        roots.append(write_tree(cpu,gpu,resources,dict(course,meshes=[mesh]),False,motion=i))
+        common.append(name_hash(motion_name(i)))
+    for i,p in enumerate(particles,len(animated)):
+        roots.append(particle_tree(cpu,gpu,resources,course,p,i))
+        common.append(name_hash(motion_name(i)))
+    if len(set(common))!=len(common):raise ValueError('Duplicate scenery tree hash')
+    names=cpu.pointers(common)
+    cpu.put(group,'6I',2109233808,0,names,name_hash('g_common'),len(common),names)
     if has_sky:cpu.put(group+24,'3I',name_hash('g_skydome'),1,cpu.pointers([name_hash(SKY_NAME)]))
-    cpu.put(0,'9I',len(roots),36,len(resources),offset,1+len(roots),group,0,offset,0)
+    cpu.put(0,'9I',len(roots),36,len(resources),offset,2+int(has_sky),group,0,offset,0)
     cpu.put(36,str(len(roots))+'I',*roots)
     cpu.put(offset,str(len(resources))+'I',*resources.values())
     # PC forest buffers occupy whole 4 KiB pages after the entry table.
@@ -693,6 +941,9 @@ def forest(course):
         shadow,streams=caster_forest(course)
         entries.append(('track_shadow.Forest',shadow,len(gpu)))
         gpu.extend(streams)
+    if course.get('intro_shots'):
+        entries.append(('cameras.Forest',camera_forest(course['intro_shots']),len(gpu)))
+        gpu.extend(bytes(4096))
     library=Block(4+16*len(entries))
     library.put(0,'I',len(entries))
     starts=[library.add(data) for _,data,_ in entries]
@@ -701,7 +952,72 @@ def forest(course):
     return library,gpu
 
 
-def visibility(collision,sky=False):
+def particle_cuts(values):
+    """Shared internal cell boundaries for PC export and Blender preview."""
+    a,b=values.min(),values.max()
+    n=min(12,int((b-a)//180)+1)
+    step=max(180.,(b-a)/n)
+    return [(a+b)/2+(i-n/2)*step for i in range(1,n)]
+
+
+def particle_visibility(collision,sky,moving,particles,mode):
+    """Keep scenery in every cell and group particle root IDs by horizontal position."""
+    total=moving+len(particles)
+    if not particles or mode=='ALL':
+        return visibility(collision,sky,total)
+    radius={'NEAR':1,'FAR':2}[mode]
+    points=np.asarray([p['pos'] for p in particles],dtype=float)
+    if not np.isfinite(points).all():raise ValueError('Invalid particle position')
+    bounds=np.array(struct.unpack_from('<6f',collision,24)).reshape(2,3)
+    low=np.minimum(bounds[0],points.min(axis=0))-5000
+    high=np.maximum(bounds[1],points.max(axis=0))+5000
+    # Bound the table size on large maps by widening cells, never shrinking them.
+    def edges(axis):
+        return [low[axis]]+particle_cuts(points[:,axis])+[high[axis]]
+    xs,zs=edges(0),edges(2)
+    if max(len(xs),len(zs))<=radius+2:
+        return visibility(collision,sky,total)
+    cells=[(x,z) for z in range(len(zs)-1) for x in range(len(xs)-1)]
+    groups={c:[] for c in cells}
+    for i,(x,_,z) in enumerate(points):
+        key=(np.searchsorted(xs,x,side='right')-1,np.searchsorted(zs,z,side='right')-1)
+        groups[key].append(name_hash(motion_name(moving+i)))
+    roots=[name_hash(TREE_NAME)]
+    if sky:roots.append(name_hash(SKY_NAME))
+    roots.extend(name_hash(motion_name(i)) for i in range(moving))
+    fixed=len(roots)
+    for group in groups.values():roots.extend(group)
+    def box(x,z,region):
+        a=np.array([xs[x],low[1],zs[z]])
+        b=np.array([xs[x+1],high[1],zs[z+1]])
+        return pack('20f',1,0,0,0,0,1,0,0,0,0,1,0,*((a+b)/2),
+                    np.linalg.norm(b-a) if region else 1,*((b-a)/2),1)
+    v=Block(48)
+    n=len(cells)
+    cameras=v.add(b''.join(box(x,z,False) for x,z in cells))
+    regions=v.add(b''.join(box(x,z,True) for x,z in cells))
+    records=v.add(bytes(16*(n+1)))
+    empty=v.add(pack('HH',0x8000,0),4)
+    all_regions=v.add(pack('4H',0,n,0xffff,0),4)
+    for j,cell in enumerate([None]+cells):
+        # Each pair skips hidden IDs, then includes consecutive visible IDs.
+        runs=[0,fixed]
+        skip=0
+        for (x,z),group in groups.items():
+            if not group:continue
+            if cell is None or max(abs(x-cell[0]),abs(z-cell[1]))<=radius:
+                if skip:runs.extend((skip,0))
+                runs[-1]+=len(group)
+                skip=0
+            else:skip+=len(group)
+        run=v.add(pack(f'{len(runs)+2}H',*runs,0xffff,0),4)
+        v.put(records+j*16,'4I',empty,empty,run,all_regions)
+    names=v.pointers(roots)
+    v.put(0,'10I',0,0,len(roots),len(roots),records,names,n,cameras,n,regions)
+    return v
+
+
+def visibility(collision,sky=False,moving=0):
     # A single whole-tree entry (third PVD category) and one enclosing cell.
     # Both the fallback and in-cell records include the same tree and cell.
     bounds=np.array(struct.unpack_from('<6f',collision,24)).reshape(2,3)
@@ -720,6 +1036,7 @@ def visibility(collision,sky=False):
     empty=b.add(pack('HH',0x8000,0),4)
     roots=[name_hash(TREE_NAME)]
     if sky:roots.append(name_hash(SKY_NAME))
+    roots.extend(name_hash(motion_name(i)) for i in range(moving))
     run=b.add(pack('4H',0,len(roots),0xffff,0),4)
     # The fourth list indexes regions, independent of the number of tree roots.
     regions=run if len(roots)==1 else b.add(pack('4H',0,1,0xffff,0),4)
@@ -732,7 +1049,112 @@ def visibility(collision,sky=False):
 RACE_OBJECTS={'Gadgets':'Item Box','Zipper':'Boost Pad','Sunflower':'Breakable Sunflower'}
 
 
-def race_data(source,objects,library,gpu):
+def center_platform(mesh,clips):
+    """Rebase on the local box center, preserving world poses at every sample."""
+    points=np.asarray(mesh['vertices'],dtype=float)
+    center=(points.min(axis=0)+points.max(axis=0))*.5
+    if np.max(np.abs(center))<1e-6:return mesh,clips
+    # Keep the original planar mapping for meshes without explicit UVs.
+    uv=mesh['uv']
+    if uv is None:uv=points[np.asarray(mesh['triangles'])][:,:,[0,2]]/8
+    rebased=[]
+    for clip in clips:
+        poses=np.array(clip['motion'],dtype=float)
+        # PC quaternions are XYZW. Transform the offset by scale then rotation.
+        q=poses[:,3:7]
+        q=q/np.linalg.norm(q,axis=1,keepdims=True)
+        delta=poses[:,7:10]*center
+        cross=2*np.cross(q[:,:3],delta)
+        poses[:,:3]+=delta+q[:,3:4]*cross+np.cross(q[:,:3],cross)
+        rebased.append(dict(clip,motion=poses))
+    return dict(mesh,vertices=points-center,uv=uv),rebased
+
+
+def platform_anchor_height(clips):
+    """PC Y locator for the centered platform, shared by every clip."""
+    poses=np.vstack([clip['motion'] for clip in clips])
+    heights=poses[:,1]
+    q=poses[:,3:7]
+    x,y,z,w=(q/np.linalg.norm(q,axis=1,keepdims=True)).T
+    # World up in local coordinates ignores quaternion sign and world yaw.
+    up=np.column_stack((2*(x*y+w*z),1-2*(x*x+z*z),2*(y*z-w*x)))
+    if np.max(np.ptp(up,axis=0))>1e-4:
+        # Anchor30 and Anchor45 both used 1.5 m above the lowest center.
+        return min(heights.max(),heights.min()+1.5)
+    return heights.max()
+
+
+def hazard_page(cpu,streams,hazards,logic,ids):
+    # Extend the item forest in place. All existing pointers stay page-relative.
+    def u(p):return struct.unpack_from('<I',cpu,p)[0]
+    def array(p):return list(struct.unpack_from('<%dI'%u(p),cpu,u(p+4)))
+    roots,bindings=array(0),array(8)
+    group=next(p for p in range(u(20),u(20)+12*u(16),12) if u(p)==name_hash('g_common'))
+    names=array(group+4)
+    resources={}
+    for i,mesh in enumerate(hazards):
+        if mesh.get('skin') or mesh['role']!='VISUAL' or not mesh.get('motion'):
+            raise ValueError(mesh['name']+': Moving collision needs animated rigid Scenery.')
+        # Use a common origin across clips. PC Y is vertical. Preserve
+        # world poses when changing the locator for a lift or drawbridge.
+        source_clips=mesh.get('clips') or [dict(name='Auto',motion=mesh['motion'])]
+        origin=np.array(mesh['motion'][0][:3],dtype=float)
+        if mesh.get('collision_mode') in ('PLATFORM','SOLID_WALL'):
+            mesh,source_clips=center_platform(mesh,source_clips)
+            origin=np.array(source_clips[0]['motion'][0][:3],dtype=float)
+            origin[1]=platform_anchor_height(source_clips)
+        clips=[]
+        for clip in source_clips:
+            samples=np.array(clip['motion'],dtype=float)
+            samples[:,:3]-=origin
+            clips.append(dict(clip,motion=samples))
+        for name in ('Hit','Start'):
+            if not any(c['name']==name for c in clips):
+                clips.append(dict(clips[0],name=name))
+        prop=dict(mesh,clips=clips,motion=clips[0]['motion'])
+        # Separate namespace from regular scenery roots.
+        index=4096+i
+        root=write_tree(cpu,streams,resources,dict(meshes=[prop],textures=mesh['hazard_textures']),False,motion=index)
+        roots.append(root)
+        names.append(u(root+4))
+        key=name_hash('GSSAR_hazard_'+mesh['name'])
+        if key in ids:raise ValueError('Duplicate hazard ID. Rename '+mesh['name'])
+        ids.add(key)
+        # Keep each tested locator profile intact while assigning the new model.
+        mode=mesh.get('collision_mode','HAZARD')
+        if mode=='BUMPER':
+            group_name,profile='l_Hazards',0x6F8499E9
+            fields=(name_hash('Shunter'),0,0x7212E470,0xC10,0,0,0,0x3f800000)
+        elif mode in ('PLATFORM','SOLID_WALL'):
+            # Tested Top150 combination of RouletteTest dummy and hazard group.
+            group_name,profile='l_Hazards',0x26E6CA5E
+            fields=(name_hash('Dummy_Drivable'),0,0xD3F77803,0x10,0,0,0,0x3f800000)
+        elif mode=='HAZARD':
+            group_name,profile='l_Baddies',0x69F86A0D
+            fields=(name_hash('AnimTrackObject_Loop'),0,0xD3F77803,0xC90,0,0,0x3f800000,0x3f800000)
+        else:raise ValueError('Unknown moving collision mode: '+str(mode))
+        logic.extend(pack('12I8f',name_hash(group_name),key,profile,u(root+4),*fields,*origin,1,0,0,0,1))
+    bindings.extend(resources.values())
+    for slot,values in ((0,roots),(8,bindings),(group+4,names)):
+        cpu.put(slot,'2I',len(values),cpu.pointers(values))
+    cpu.extend(bytes(-len(cpu)%4096))
+    streams.extend(bytes(-len(streams)%4096))
+    logic.put(12,'I',len(ids))
+
+
+def race_data(source,objects,library,gpu,hazards=()):
+    if not objects:
+        cpu=Block(60)
+        cpu.put(0,'9I',0,36,0,36,2,36,0,36,0)
+        cpu.put(36,'6I',2109233808,0,60,name_hash('g_common'),0,60)
+        streams=Block(16)
+        logic=Block(pack('8I',name_hash('track.LogicData'),65538,0,0,32,32,32,0))
+        hazard_page(cpu,streams,hazards,logic,set())
+        return append_items(library,gpu,cpu,streams),logic
+    return stock_items(source,objects,library,gpu,hazards)
+
+
+def stock_items(source,objects,library,gpu,hazards):
     """Reuse the local PC item library as an intact pair of relative-addressed pages."""
     import hashlib
     path=Path(source)
@@ -755,22 +1177,9 @@ def race_data(source,objects,library,gpu):
     fore=chunks[b'FORE']
     entries=[struct.unpack_from('<4I',fore,4+16*i) for i in range(struct.unpack_from('<I',fore)[0])]
     index=next(i for i,e in enumerate(entries) if e[0]==name_hash('item.Forest'))
-    _,_,start,gstart=entries[index]
+    _,_,page_start,gstart=entries[index]
     _,_,stop,gstop=entries[index+1]
     if gstop>len(streams) or len(gpu)%4096:raise ValueError('Invalid item stream boundary')
-    # Rebuild the table so all names remain after the final CPU page.
-    count,_,end=struct.unpack_from('<3I',library)
-    result=Block(4+16*(count+1))
-    result.put(0,'I',count+1)
-    first=struct.unpack_from('<I',library,12)[0]
-    base=result.add(library[first:end])
-    item=result.add(fore[start:stop])
-    for i in range(count):
-        key,name,pos,stream=struct.unpack_from('<4I',library,4+16*i)
-        result.put(4+16*i,'4I',key,result.string(library[name:library.index(0,name)].decode()),base+pos-first,stream)
-    result.put(4+16*count,'4I',name_hash('item.Forest'),result.string('item.Forest'),item,len(gpu))
-    gpu.extend(streams[gstart:gstop])
-
     original=chunks[b'LOGC']
     total,_,_,start=struct.unpack_from('<4I',original,12)
     if start<32 or start+80*total!=len(original):
@@ -787,28 +1196,58 @@ def race_data(source,objects,library,gpu):
         pos=logic.add(templates[name_hash(obj['kind'])])
         logic.put(pos+4,'I',key)
         logic.put(pos+48,'8f',*obj['position'],1,*obj['rotation'])
-    return result,logic
+    cpu=Block(fore[page_start:stop])
+    page=Block(streams[gstart:gstop])
+    if hazards:hazard_page(cpu,page,hazards,logic,ids)
+    return append_items(library,gpu,cpu,page),logic
+
+
+def append_items(library,gpu,cpu,streams):
+    # Rebuild the table so all names remain after the final CPU page.
+    count,_,end=struct.unpack_from('<3I',library)
+    result=Block(4+16*(count+1))
+    result.put(0,'I',count+1)
+    first=struct.unpack_from('<I',library,12)[0]
+    base=result.add(library[first:end])
+    item=result.add(cpu)
+    for i in range(count):
+        key,name,pos,stream=struct.unpack_from('<4I',library,4+16*i)
+        result.put(4+16*i,'4I',key,result.string(library[name:library.index(0,name)].decode()),base+pos-first,stream)
+    result.put(4+16*count,'4I',name_hash('item.Forest'),result.string('item.Forest'),item,len(gpu))
+    gpu.extend(streams)
+
+    return result
+
+
+def checked_assets(course):
+    hazards=[dict(m,hazard_textures=course.get('textures',{})) for m in course['meshes'] if m.get('moving_box')]
+    if hazards:course=dict(course,meshes=[m for m in course['meshes'] if not m.get('moving_box')])
+    library,gpu=forest(course)
+    check_forest(library,gpu)
+    logic=pack('8I',name_hash('track.LogicData'),65538,0,0,32,32,32,0)
+    objects=course.get('race_objects') or []
+    if objects or hazards:
+        library,logic=race_data(course.get('item_source'),objects,library,gpu,hazards)
+    expected=len(objects)+len(hazards)
+    if struct.unpack_from('<6I',logic,4)!=(65538,0,expected,32,32,32) or len(logic)!=32+80*expected:
+        raise ValueError('Custom track LOGC does not match the race object count')
+    return course,library,gpu,logic
 
 
 def encode(course,collision):
     if collision[:4]==b'GC32' or course.get('collision_format')=='GC32':
         raise ValueError('GC32 collision is for the editor and course source only. The PC game requires 16-bit collision.')
-    library,gpu=forest(course)
+    course,library,gpu,logic=checked_assets(course)
     coli=Block(collision)
     coli.put(0,'I',name_hash('track.CollisionData'))
     coli.extend(b'track.CollisionData')
-    check_forest(library,gpu)
     nav=navigation(course)
     check_navigation(nav)
-    logic=pack('8I',name_hash('track.LogicData'),65538,0,0,32,32,32,0)
-    if course.get('race_objects'):
-        library,logic=race_data(course['item_source'],course['race_objects'],library,gpu)
-    expected=len(course.get('race_objects') or [])
-    if struct.unpack_from('<6I',logic,4)!=(65538,0,expected,32,32,32) or len(logic)!=32+80*expected:
-        raise ValueError('Custom track LOGC does not match the race object count')
     refs=[4+16*i+k for i in range(struct.unpack_from('<I',library)[0]) for k in (4,8)]
     cpu=chunk(b'TRAK',nav)+chunk(b'FORE',library,refs)
-    cpu+=chunk(b'PVD4',visibility(collision,any(m['role']=='SKY' for m in course['meshes'])))
+    cpu+=chunk(b'PVD4',particle_visibility(collision,any(m['role']=='SKY' for m in course['meshes']),
+        sum(bool(m.get('motion')) for m in course['meshes']),course.get('particles',[]),
+        course.get('particle_visibility','ALL')))
     cpu+=chunk(b'COLI',coli,range(48,72,4))
     cpu+=chunk(b'LOGC',logic,(16,20,24))
     return tuple(zlib.compress(pack('I',len(buf))+buf) for buf in (cpu,gpu))
@@ -879,6 +1318,14 @@ def save_pair(path,course,collision,lighting=False):
 def check_forest(library,gpu):
     """Read the serialized buffers, including the shader access seen in the PC dump."""
     count,_,end,base,_=struct.unpack_from('<5I',library)
+    if count in (2,3) and struct.unpack_from('<I',library,4+16*(count-1))[0]==name_hash('cameras.Forest'):
+        _,name,start,offset=struct.unpack_from('<4I',library,4+16*(count-1))
+        if not (base<start<end<=len(library) and 0<offset<len(gpu) and
+                library[name:name+15]==b'cameras.Forest\0' and
+                struct.unpack_from('<I',library,start)[0]==1):raise ValueError('Invalid camera page')
+        end=start
+        gpu=memoryview(gpu)[:offset]
+        count-=1
     if count not in (1,2):raise ValueError('Unexpected forest count')
     if count==2:
         key,name,start,offset=struct.unpack_from('<4I',library,20)
@@ -893,14 +1340,35 @@ def check_forest(library,gpu):
     def u(pos):
         if pos<0 or pos+4>len(cpu):raise ValueError('Forest pointer outside CPU block')
         return struct.unpack_from('<I',cpu,pos)[0]
-    if u(0) not in (1,2):raise ValueError('Expected course and optional sky')
+    if not 1<=u(0)<=4096 or u(16) not in (2,3):raise ValueError('Invalid scenery groups')
     bindings=set()
+    sky=u(16)==3
     for i in range(u(0)):
-        check_tree(cpu,gpu,u,u(u(4)+4*i),bindings,i==1)
+        tree=u(u(4)+4*i)
+        idx=i-1-int(sky)
+        if idx>=0 and u(tree+56):
+            a=u(u(tree+60))
+            if (u(tree+4)!=name_hash(motion_name(idx)) or u(tree+56)!=1 or u(tree+8)!=2
+                    or u(a)!=1 or u(a+4)!=4 or u(a+228)!=0 or u(a+220)!=a+240
+                    or u(a+224)!=a+384 or u(u(a+388)+8)+349652>len(gpu)):
+                raise ValueError('Invalid particle tree')
+            continue
+        if idx>=0:
+            entry=u(tree+80)
+            if not u(tree+76) or u(entry+8)!=name_hash('Auto'):raise ValueError('Missing Auto clip')
+            for j in range(u(tree+76)):
+                anim=u(entry+12*j)
+                n=u(anim+4)
+                uv=u(tree+28)
+                bones=u(tree+8)
+                if (u(anim)!=1 or u(anim+8)!=bones or u(anim+12)!=uv or not 2<=n<=20000 or
+                    u(anim+24+8*bones)&15!=7 or u(anim+20)+(160*bones+80*uv)*n>len(cpu)):
+                    raise ValueError('Invalid scenery clip')
+        check_tree(cpu,gpu,u,tree,bindings,sky and i==1,idx)
 
 
-def check_tree(cpu,gpu,u,tree,bindings,sky):
-    if u(tree+4)!=name_hash(SKY_NAME if sky else TREE_NAME):raise ValueError('Unexpected root')
+def check_tree(cpu,gpu,u,tree,bindings,sky,idx=-1):
+    if u(tree+4)!=name_hash(motion_name(idx) if idx>=0 else SKY_NAME if sky else TREE_NAME):raise ValueError('Unexpected root')
     if u(tree+40):
         if sky or u(tree+40)!=2 or u(tree+8)!=3:raise ValueError('Incomplete daylight rig')
         for i in range(2):
@@ -909,6 +1377,7 @@ def check_tree(cpu,gpu,u,tree,bindings,sky):
     if u(4)!=36 or not u(28) or not all(u(tree+k) for k in (36,44,52,60,68,72,80,88,96)):
         raise ValueError('Missing PC forest array storage')
     branch=u(u(tree+12))
+    if idx<0 and not sky and not u(branch+4)&(8<<16):return
     mesh=u(branch+20)
     if not u(mesh+16):raise ValueError('Empty render mesh')
     for i in range(u(mesh+16)):
@@ -964,7 +1433,8 @@ def check_tree(cpu,gpu,u,tree,bindings,sky):
         n=u(stream+16)
         ix=u(prim+144)
         count=u(prim+140)
-        if not n or not count or count%3 or u(stream+12)!=28 or u(stream+20)+n*28>len(gpu):
+        stride=36 if u(mesh+24) else 28
+        if not n or not count or count%3 or u(stream+12)!=stride or u(stream+20)+n*stride>len(gpu):
             raise ValueError(f'Invalid vertex stream on primitive {i}')
         if ix+2*count>len(gpu) or np.frombuffer(gpu,'<u2',count,ix).max()>=n:
             raise ValueError(f'Invalid index buffer on primitive {i}')

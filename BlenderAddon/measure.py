@@ -94,6 +94,28 @@ def labels():
     finally:blf.disable(0,blf.SHADOW)
 
 
+def hazard_lines(ctx):
+    from .scenery import hitbox_scale
+    # Blender orders the bounding corners in two rings along local X.
+    edges=(0,1,1,2,2,3,3,0,4,5,5,6,6,7,7,4,0,4,1,5,2,6,3,7)
+    lines=[]
+    deps=ctx.evaluated_depsgraph_get()
+    for obj in ctx.visible_objects:
+        if (obj.type!='MESH' or not obj.gssar_moving_box or obj.gassar_motion=='STATIC'
+                or obj.get('gassar_role','VISUAL')!='VISUAL' or obj.get('gassar_path')
+                or obj.get('gassar_wall_proxy')):continue
+        mesh=obj.evaluated_get(deps)
+        if not mesh.data.vertices:continue
+        matrix=mesh.matrix_world
+        center=(Vector(mesh.bound_box[0])+Vector(mesh.bound_box[6]))*.5
+        for settings in (obj,*obj.gssar_extra_boxes):
+            offset=Vector(settings.gssar_box_offset)
+            scale=Vector(hitbox_scale(obj,settings))
+            corners=[matrix@(center+offset+(Vector(co)-center)*scale) for co in mesh.bound_box]
+            lines.extend(corners[i] for i in edges)
+    return lines
+
+
 def draw():
     import gpu
     from gpu_extras.batch import batch_for_shader
@@ -116,6 +138,8 @@ def draw():
         for color,verts in bound_lines(scene,overlay).items():lines[color]=verts
     jump=jumps.get(scene.session_uid)
     if jump:lines.update(jump['lines'])
+    if scene.get('gassar_scratch') and scene.gssar_show_hitboxes:
+        lines[(1.,.075,.45,1.)]=hazard_lines(ctx)
     if not lines:return
     shader=gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
     old=gpu.state.depth_test_get()
@@ -670,6 +694,9 @@ def clear(*args):
 
 def register():
     global handler,text_handler
+    bpy.types.Scene.gssar_show_hitboxes=bpy.props.BoolProperty(name='Show Hazard Hitboxes',
+        description='Draw pink boxes around visible hazards and bumpers at the current frame. Requires viewport overlays',
+        default=False,options=set())
     bpy.types.Scene.gassar_jump_buffer=bpy.props.IntProperty(name='Landing Buffer',default=16,min=0,max=512,
         description='Additional exported waypoints after each selected section. Alternate routes stop at the merge')
     bpy.utils.register_class(GASSAR_OT_jump_zone)
@@ -702,6 +729,7 @@ def register():
 
 def unregister():
     bpy.app.timers.unregister(live_update)
+    del bpy.types.Scene.gssar_show_hitboxes
     bpy.app.handlers.depsgraph_update_post.remove(changed)
     bpy.app.handlers.load_pre.remove(clear)
     bpy.types.SpaceView3D.draw_handler_remove(text_handler,'WINDOW')

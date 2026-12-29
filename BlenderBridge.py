@@ -90,6 +90,174 @@ def parse(path):
         return Record(textures=textures, forests=forests, rigs=rigs, parts=parts, clips=clips)
 
 
+def spline_samples(a,keys,block,dim):
+    """Evaluate native PC segment end times at integer source frames."""
+    if not keys:return np.tile(block[:dim],(a.frames,1))
+    ends=np.asarray(keys,dtype=int)
+    if np.any(np.diff(ends)<0):raise ValueError('Unsorted key times')
+    f=np.arange(a.frames)
+    seg=np.minimum(np.searchsorted(ends,f),len(ends)-1)
+    start=np.r_[0,ends[:-1]][seg]
+    t=np.clip((f-start)/np.maximum(1,ends[seg]-start),0,1).astype('f')[:,None]
+    if a.kind==1:
+        x,y,z,w=block.reshape(-1,dim,4)[seg].transpose(2,0,1)
+        return ((x*t+y)*t+z)*t+w
+    segments=block[dim:].reshape(-1,3,dim)
+    p0=np.vstack((block[:dim],segments[:,2]))[seg]
+    m0,m1,p1=segments[seg].transpose(1,0,2)
+    return (2*t**3-3*t**2+1)*p0+(t**3-2*t**2+t)*m0+(-2*t**3+3*t**2)*p1+(t**3-t**2)*m1
+
+
+def recover_clips(s,root):
+    # Older scene.bin files preserve type 1 coefficients, but omit UV/float
+    # counts. The matching original forest provides the layout and UV slots.
+    if not any(a.kind in (1,4) for a in s.clips):return
+    paths=list((root/'Source').glob('*.zif'))
+    if len(paths)!=1:return
+    data=zlib.decompress(paths[0].read_bytes())
+    pos=4 if struct.unpack_from('<I',data)[0] in (len(data),len(data)-4) else 0
+    while pos+16<=len(data):
+        tag,length=struct.unpack_from('<4sI',data,pos)
+        if tag==b'FORE':break
+        if length<16:return
+        pos+=length
+    else:return
+    base=pos+16
+    def u(offset):return struct.unpack_from('<I',data,offset)[0]
+    forests={}
+    if u(base)>4096:return
+    for i in range(u(base)):
+        start=base+u(base+8+16*i)
+        name=data[start:start+256].split(b'\0',1)[0].decode('utf8','replace')
+        forests[name]=base+u(base+12+16*i)
+    counters={}
+    layouts={}
+    for a in s.clips:
+        index=counters.get(a.rig,0)
+        counters[a.rig]=index+1
+        if a.kind not in (1,4) or not 1<=a.frames<=200000 or a.rig not in s.rigs:continue
+        try:
+            fi,ti=a.rig
+            forest=forests.get(s.forests[fi])
+            if forest is None:continue
+            if not 0<=ti<u(forest):continue
+            tree=forest+u(forest+u(forest+4)+4*ti)
+            if index>=u(tree+76):continue
+            anim=forest+u(forest+u(tree+80)+12*index)
+            kind,frames,bones,uv,scalars=struct.unpack_from('<5I',data,anim)
+            if (kind,frames,bones)!=(a.kind,a.frames,a.bones) or uv>8192 or scalars>8192:continue
+            if a.kind==1 and not a.keys.size and any(a.masks):
+                # Visibility-only clips have no float payload, so older
+                # bridges omitted the key directory. Recover it in place.
+                cursor=anim+24+8*bones+4*len(a.masks)
+                start=cursor
+                for mask in a.masks:
+                    for _ in range(int(mask).bit_count()):
+                        count=struct.unpack_from('<H',data,cursor+2)[0]
+                        cursor+=4+2*count
+                if cursor<=forest+u(anim+20):
+                    a.keys=np.frombuffer(data,'<i2',(cursor-start)//2,start).copy()
+            if uv:layouts[a.rig]=(forest,uv)
+            decode_extra(a,s.rigs[a.rig],uv,scalars)
+        except (ValueError,IndexError,struct.error) as error:
+            print('Preserving unsupported animation channels',a.i,a.name,error)
+    for p in s.parts:
+        if p.rig in layouts and p.address is not None:
+            forest,count=layouts[p.rig]
+            addr=forest+p.address+96
+            if 0<=addr<len(data) and data[addr]<min(count,255):p.uv_anim=data[addr]
+
+
+def decode_extra(a,sk,uv,scalars):
+    si=vi=0
+    extras={}
+    samples=None
+    if not a.samples.size and a.bones and len(sk.trs)>=a.bones:
+        if a.bones*a.frames>8000000:raise ValueError('Large undecoded clip')
+        samples=np.tile(sk.trs[:a.bones],(a.frames,1,1))
+    def active(bit):
+        return int(a.masks[bit//32])&(1<<(bit%32))
+    def stream(dim):
+        nonlocal si,vi
+        n=int(a.keys[si+1])
+        if n<0 or si+n+2>len(a.keys):raise ValueError('Invalid key count')
+        keys=a.keys[si+2:si+2+n].tolist()
+        si+=n+2
+        if not dim:return keys
+        length=dim*(4*n if a.kind==1 else 1+3*n)
+        if not length or vi+length>len(a.values):raise ValueError('Incomplete curve')
+        vi+=length
+        return keys,a.values[vi-length:vi]
+    for b in range(a.bones):
+        for ch,dim in enumerate((3,4,3,0)):
+            if not active(b*4+ch):continue
+            if ch==3:
+                times=stream(0)
+                extras[f'Visible {b}']=(1-np.searchsorted(times,np.arange(a.frames),side='right')%2)[:,None]
+                continue
+            keys,block=stream(dim)
+            if samples is not None:
+                values=spline_samples(a,keys,block,dim)
+                if dim==4:values/=np.maximum(np.linalg.norm(values,axis=1,keepdims=True),1e-8)
+                off=(0,3,7)[ch]
+                samples[:,b,off:off+dim]=values
+    for i in range(uv):
+        for ch,(name,dim) in enumerate((('Offset',2),('Angle',1),('Scale',2))):
+            if active(4*(a.bones+i)+ch):
+                keys,block=stream(dim)
+                extras[f'UV {i} {name}']=spline_samples(a,keys,block,dim)
+    for i in range(scalars):
+        if active(4*(a.bones+uv)+i):
+            keys,block=stream(1)
+            extras[f'Float {i}']=spline_samples(a,keys,block,1)
+    if not all(np.isfinite(v).all() for v in extras.values()):raise ValueError('Invalid animation values')
+    a.extras=extras
+    if samples is not None and (vi or extras or not any(a.masks)) and np.isfinite(samples).all():
+        if not (vi or extras):a.rest_only=True
+        a.samples=samples.ravel()
+        a.recovered=True
+
+
+def extra_curves(a,rig,curves):
+    for name,values in getattr(a,'extras',{}).items():
+        if name not in rig:rig[name]=[float(x) for x in values[0]]
+        for i,col in enumerate(values.T):
+            fc=curves.new('["'+name+'"]',index=i)
+            frames=np.arange(len(col))
+            if name.startswith('Visible '):frames=np.r_[0,np.flatnonzero(np.diff(col))+1]
+            fc.keyframe_points.add(len(frames))
+            fc.keyframe_points.foreach_set('co',np.column_stack((frames+1,col[frames])).astype('f').ravel())
+            for pt in fc.keyframe_points:pt.interpolation='CONSTANT' if name.startswith('Visible ') else 'LINEAR'
+            fc.update()
+
+
+def bind_uv(mat,index,rig):
+    if not mat or not mat.node_tree or index is None or rig is None:return
+    tree=mat.node_tree
+    tex=next((node for node in tree.nodes if node.type=='TEX_IMAGE' and 'gassar_dds_slot' in node),None)
+    if not tex or mat.get('gassar_uv_motion'):return
+    active=[(f'UV {index} {name}',socket,axes) for name,socket,axes in
+            [('Offset','Location',(0,1)),('Angle','Rotation',(2,)),('Scale','Scale',(0,1))]
+            if f'UV {index} {name}' in rig]
+    if not active:return
+    mapping=tree.nodes.new('ShaderNodeMapping')
+    mapping.label='PC texture animation'
+    mapping.location=tex.location.x-240,tex.location.y
+    coord=tree.nodes.new('ShaderNodeTexCoord')
+    coord.location=mapping.location.x-200,mapping.location.y
+    tree.links.new(coord.outputs['UV'],mapping.inputs['Vector'])
+    tree.links.new(mapping.outputs[0],tex.inputs['Vector'])
+    for key,socket,axes in active:
+        for i,axis in enumerate(axes):
+            driver=mapping.inputs[socket].driver_add('default_value',axis).driver
+            driver.type='AVERAGE'
+            var=driver.variables.new()
+            var.type='SINGLE_PROP'
+            var.targets[0].id=rig
+            var.targets[0].data_path=f'["{key}"][{i}]'
+    mat['gassar_uv_motion']=True
+
+
 def channels(a):
     si = vi = po = 0
     for b in range(a.bones):
@@ -156,9 +324,10 @@ def curves_of(action):
     return action.layers[0].strips[0].channelbag(action.slots[0]).fcurves
 
 
-def action_hash(action):
+def action_hash(action,extras_only=False):
     h = hashlib.sha256()
     for fc in curves_of(action):
+        if extras_only and not fc.data_path.startswith('[\"'):continue
         h.update(f'{fc.data_path}:{fc.array_index}'.encode())
         pts = np.empty(len(fc.keyframe_points)*2, 'f')
         fc.keyframe_points.foreach_get('co',pts)
@@ -205,7 +374,18 @@ def add_action(a, sk, rig):
             for point in fc.keyframe_points:
                 point.interpolation='LINEAR'
             fc.update()
+    if getattr(a,'rest_only',False):
+        action['gassar_rest_only']=True
+        # A timed bind pose is a real entry but has no moving channels.
+        rig['PC bind pose']=0.
+        fc=curves.new('["PC bind pose"]')
+        fc.keyframe_points.insert(1,0)
+        if a.frames>1:fc.keyframe_points.insert(a.frames,0)
+    extra_curves(a,rig,curves)
+    action['gassar_rig']=str(a.rig)
+    action['gassar_tree']=sk.names[0] if sk.names else rig.name
     action['source_hash'] = action_hash(action)
+    action['extra_hash']=action_hash(action,True)
     ad = rig.animation_data_create()
     # Give every clip an explicit rig binding. Keep preview strips muted so
     # switching the active action never blends unrelated animations.
@@ -215,7 +395,7 @@ def add_action(a, sk, rig):
     strip=track.strips.new(action.name,1,action)
     strip.action_slot=slot
     strip.extrapolation='NOTHING'
-    if ad.action is None or (a.name=='Speed1' and not ad.action.name.startswith('Speed1 [')):
+    if not getattr(a,'rest_only',False) and (ad.action is None or (a.name=='Speed1' and not ad.action.name.startswith('Speed1 ['))):
         ad.action=action
         ad.action_slot=slot
 
@@ -309,6 +489,7 @@ def preview_surface(mat,tex,shader,images,blend,fps):
 
 
 def make_scene(s, root):
+    recover_clips(s,root)
     bpy.ops.wm.read_factory_settings(use_empty=True)
     scene = bpy.context.scene
     scene['gassar_native_uv']=True
@@ -324,7 +505,7 @@ def make_scene(s, root):
             col.hide_viewport=True
             col.hide_render=True
         cols.append(col)
-    tex=root/'Textures'
+    tex=root.resolve()/'Textures'
     tex.mkdir(exist_ok=True)
     images={}
     texture_names=[]
@@ -386,7 +567,7 @@ def make_scene(s, root):
             rgba=np.frombuffer(p.stream,'u1',28*len(p.v)).reshape(-1,28)[:,[22,21,20,23]]
             attr=data.color_attributes.new(name='Color',type='BYTE_COLOR',domain='POINT')
             attr.data.foreach_set('color_srgb',(rgba.astype('f')/255).ravel())
-        key=(p.mat,p.tex,p.blend,tinted)
+        key=(p.mat,p.tex,p.blend,tinted,(p.rig,p.uv_anim) if hasattr(p,'uv_anim') else None)
         if key not in materials:
             mat=bpy.data.materials.new(p.mat or 'Material')
             mat.use_nodes=True
@@ -471,6 +652,10 @@ def make_scene(s, root):
     for a in s.clips:
         if a.samples.size and a.rig in rigs:
             add_action(a,s.rigs[a.rig],rigs[a.rig])
+    by_key={o.get('gassar_part'):o for o in scene.objects if o.type=='MESH'}
+    for part in s.parts:
+        if hasattr(part,'uv_anim') and part.key in by_key:
+            bind_uv(by_key[part.key].active_material,part.uv_anim,rigs.get(part.rig))
     scene.frame_set(1)
     source_pair=Pair(root)
     export_track(source_pair)
@@ -511,7 +696,7 @@ def make_scene(s, root):
             scene['gassar_'+p.suffix[1:].lower()]=hashlib.sha256(p.read_bytes()).hexdigest()
     (root/'Clips.txt').write_text('\n'.join(
         f'{a.i}    {a.name}   {a.frames} frames   {a.fps:g} fps   '+
-        ('Action' if a.samples.size else 'Preserved in source') for a in s.clips),encoding='utf8')
+        ('Bind pose' if getattr(a,'rest_only',False) else 'Action' if a.samples.size else 'Preserved in source') for a in s.clips),encoding='utf8')
     scene['gassar_id']=hashlib.sha256((root/'scene.bin').read_bytes()).hexdigest()
     bpy.ops.wm.save_as_mainfile(filepath=str(root/'Scene.blend'),relative_remap=False)
     print('Exported',len(s.parts),'parts',len(images),'textures',len(bpy.data.actions),'actions')
@@ -562,7 +747,7 @@ def validate_lighting(nav,sh,gpu):
 class Pair:
     """Keep unknown chunks intact. GPU pointer values are relative to each forest."""
     def __init__(self,root):
-        self.files=list((root/'Source').glob('*.zif'))
+        self.files=[root] if root.is_file() else list((root/'Source').glob('*.zif'))
         if len(self.files)!=1:raise ValueError('Expected one original PC pair')
         self.files.append(self.files[0].with_suffix('.zig'))
         self.z=[p.read_bytes() for p in self.files]
@@ -573,6 +758,7 @@ class Pair:
         self.has_lighting=False
         self.chunks={}
         self.growth={}
+        self.clip_jobs={}
         raw=self.raw[0]
         at=4 if struct.unpack_from('<I',raw)[0] in (len(raw),len(raw)-4) else 0
         while at+16<=len(raw):
@@ -585,6 +771,7 @@ class Pair:
         if b'TRAK' not in self.chunks:return
         main=self.files[0]
         paths=pcrt_paths(main.parent/'PCRT'/main.name)
+        if not any(p.exists() for p in paths):paths=pcrt_paths(main)
         try:
             if not any(p.exists() for p in paths):
                 paths=original_lighting(self.files,self.z)
@@ -732,6 +919,10 @@ class Pair:
                 digest=bpy.context.scene.get('gassar_pcrt_'+path.suffix[1:])
                 if digest and digest!=hashlib.sha256(data).hexdigest():
                     raise ValueError('Original PCRT changed. Restore the matching lighting files.')
+        if self.clip_jobs or getattr(self,'intro_jobs',None):
+            if __package__:from .CameraWriter import finish
+            else:from CameraWriter import finish
+            finish(self)
         dest.mkdir()
         for p,src,b,raw in zip(self.files,self.z,self.out,self.raw):
             payload=src if b==raw else zlib.compress(b,9)
@@ -942,9 +1133,11 @@ def encode_channel(block,a,c,vals):
 
 def update_action(pair,a,sk,action,rig):
     if action_hash(action)==action.get('source_hash'):return
+    if 'extra_hash' in action and action_hash(action,True)!=action['extra_hash']:
+        raise ValueError(f'{action.name}: texture, visibility and float curves are preview only. Restore those keys before exporting.')
     old=a.packed or a.values.tobytes()
     block=bytearray(old)
-    curves={(fc.data_path,fc.array_index):fc for fc in curves_of(action)}
+    curves={(fc.data_path,fc.array_index):fc for fc in curves_of(action) if not fc.data_path.startswith('["')}
     samples=a.samples.reshape(a.frames,a.bones,10)
     expected=set()
     for c in channels(a):
@@ -1082,15 +1275,30 @@ def export_current_scene(s,root,destination):
         index=action['gassar_clip']
         if index in actions:raise ValueError(f'Duplicate clip ID {index}: {actions[index].name} and {action.name}')
         actions[index]=action
+    if __package__:from . import ClipWriter
+    else:import ClipWriter
+    rebuilt=ClipWriter.prepare(pair,s,actions,rigs,sys.modules[__name__])
     for a in s.clips:
-        if not a.samples.size:continue
+        if a.rig in rebuilt:continue
+        if not a.samples.size:
+            action=actions.get(a.i)
+            if action and 'extra_hash' in action and action_hash(action)!=action.get('source_hash'):
+                raise ValueError(f'{action.name}: this recovered clip is preview only. Restore its original keys.')
+            continue
         rig=rigs.get(str(a.rig))
         if rig is None and scene.get('gassar_replace'):continue
         if rig is None or a.i not in actions:raise ValueError(f'Missing rig or action {a.name}')
         sk=s.rigs[a.rig]
         names={int(b.name[:4]):b.name for b in rig.data.bones}
         sk.blender_names=[names[i] for i in range(len(sk.parents))]
-        update_action(pair,a,sk,actions[a.i],rig)
+        act=actions[a.i]
+        if sk.names and sk.names[0].startswith('CameraAnim') and (act.get('gssar_rebuild') or
+                round(act.frame_end)!=a.frames or action_hash(act)!=act.get('source_hash') or
+                any(f.mute or f.modifiers or any(p.interpolation!='LINEAR' for p in f.keyframe_points)
+                    for f in curves_of(act) if f.data_path.startswith('pose.'))):
+            if not hasattr(pair,'intro_jobs'):pair.intro_jobs=[]
+            pair.intro_jobs.append((a,sk,act,rig,list(channels(a)),decode_extra))
+        else:update_action(pair,a,sk,act,rig)
     pair.save(Path(destination))
     return pair
 
@@ -1107,7 +1315,7 @@ elif __name__=='__main__':
     from TrackBuilder import split_objects, build_meshes, finish_collision, refresh_navigation, prepare_course
     from mathutils import Matrix, Vector, Quaternion
     mode, folder, *args=sys.argv[sys.argv.index('--')+1:]
-    root=Path(folder)
+    root=Path(folder).resolve()
     try:
         if mode=='export':
             make_scene(parse(root/'scene.bin'),root)
@@ -1121,6 +1329,7 @@ elif __name__=='__main__':
                 from gassar_pc import NativeCourse,TrackBuilder
                 gassar_pc.register()
                 course,col=TrackBuilder.collect_course(bpy.context)
+                gassar_pc.panel.attach_item_source(bpy.context.scene,course)
                 notes=course['notes']+TrackBuilder.race_warnings(course,col)
                 target=Path(destination)
                 target.mkdir()
