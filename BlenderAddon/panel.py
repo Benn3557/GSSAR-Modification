@@ -86,6 +86,8 @@ class GASSAR_OT_scratch(bpy.types.Operator):
     def execute(self,context):
         if not self.current:
             context.window.scene=bpy.data.scenes.new('Custom Course')
+        if not context.scene.get('gassar_scratch') and not context.scene.is_property_set('gssar_reflection_mode'):
+            context.scene.gssar_reflection_mode='FULL'
         context.scene['gassar_scratch']=True
         if not self.current:preview.sync(context.scene)
         return {'FINISHED'}
@@ -461,6 +463,7 @@ class GASSAR_OT_native(bpy.types.Operator,ExportHelper):
             if context.scene.gassar_sea_lighting:self.layout.label(text='Environment includes PCRT (4 files)')
             else:self.layout.prop(self,'lighting')
             self.layout.label(text='Experimental PC export',icon='INFO')
+        if context.scene.gssar_weather.enabled:self.layout.label(text='Also saves atmosphere JSON')
         self.layout.prop(context.scene,'gassar_auto_route')
         self.layout.label(text='Reusing a slot? Old ghosts may crash loading.',icon='ERROR')
         self.layout.label(text='Back up incompatible ghosts before moving them.')
@@ -487,7 +490,7 @@ class GASSAR_OT_native(bpy.types.Operator,ExportHelper):
         except Exception as exc:
             self.report({'ERROR'},str(exc))
             return {'CANCELLED'}
-        self.report({'INFO'},f"Saved {4 if include_lighting else 2} files with {len(course['route'])+TrackBuilder.branch_count(course)} waypoints")
+        self.report({'INFO'},f"Saved {(4 if include_lighting else 2)+int('weather' in course)} files with {len(course['route'])+TrackBuilder.branch_count(course)} waypoints")
         return {'FINISHED'}
 
 
@@ -1334,6 +1337,25 @@ class GASSAR_PT_builder(bpy.types.Panel):
                 line=box.row(align=True)
                 for role,label in row:line.operator('gassar.tag',text=label).role=role
             box.menu('GASSAR_MT_ground',text='Ground surface / slowdown')
+            if scratch:
+                options=section(box,'material_options','Material export settings',icon='SETTINGS')
+                if options:
+                    options.prop(scene,'gassar_opacity')
+                    options.prop(scene,'gassar_source_normals')
+                    if obj and obj.type=='MESH' and obj.active_material:
+                        options.label(text='Material: '+obj.active_material.name)
+                        options.prop(obj.active_material,'gassar_black_tint')
+            from . import material_preview, material_effects
+            effects=box.box()
+            effects.label(text='Material Effects and Texture Motion',icon='MATERIAL')
+            if obj and obj.type=='MESH' and obj.active_material:
+                mat=obj.active_material
+                effects.label(text=mat.name)
+                material_effects.draw_effects(effects,context,mat)
+            else:
+                effects.label(text='Select a mesh with a material.')
+                material_preview.controls(effects,obj,None)
+
             role=obj.get('gassar_role') if obj and obj.type=='MESH' else None
             if role in TrackBuilder.GROUND_PRESETS:
                 name,speed,_,audio,_=TrackBuilder.GROUND_PRESETS[role]
@@ -1366,6 +1388,11 @@ class GASSAR_PT_builder(bpy.types.Panel):
                 box.operator('gassar.tag',text='Shadow only (native)').role='SHADOW_ONLY'
                 if obj and obj.type=='MESH' and obj.get('gassar_role')!='SHADOW_ONLY':
                     box.prop(obj,'visible_shadow',text='Cast shadows')
+                    if obj.visible_shadow and obj.get('gassar_role') in TrackBuilder.GROUND_PRESETS:
+                        box.prop(obj,'gssar_road_shadow')
+                        if obj.gssar_road_shadow!='FULL':
+                            box.prop(obj,'gssar_road_recess')
+                            if not scene.gassar_native_shadows:box.label(text='Enable Native PC shadows in 07',icon='INFO')
                     if scenery.visual(obj):
                         box.prop(obj,'gassar_motion')
                         if obj.gassar_motion!='STATIC':
@@ -1435,103 +1462,129 @@ class GASSAR_PT_builder(bpy.types.Panel):
                 box.operator('gassar.show_models')
                 box.label(text='Material Preview shows textures')
                 box.label(text='Move, rotate or duplicate. Keep scale 1.')
-            box=section(layout,'environment','06  Environment & Water',True)
-            if box:
-                box.label(text='Sky, lighting, ocean and pools')
-                sources.draw(box,scene,True)
-                box.prop(scene,'gassar_sea_sky')
-                box.prop(scene,'gassar_sea_lighting')
-                box.label(text='Selected water plane · no collision')
-                row=box.row(align=True)
+            area=section(layout,'environment','06  Sky & Water',True)
+            if area:
+                sources.draw(area,scene,True)
+                box=section(area,'sky','Sky & reflections',True,icon='WORLD')
+                if box:
+                    from . import skybox
+                    skybox.draw(box,scene,obj)
+                    if scene.gssar_sky_source=='AUTO':box.prop(scene,'gassar_sea_sky')
+                    if not scene.gassar_sea_sky and scene.gssar_sky_source=='AUTO':
+                        box.prop(scene,'gassar_cloud_sky')
+                        if scene.gassar_cloud_sky:box.prop(scene,'gassar_sky_ev')
+                area.label(text='Assign selected plane',icon='MESH_PLANE')
+                row=area.row(align=True)
                 row.operator('gassar.tag',text='Ocean').role='OCEAN'
                 row.operator('gassar.tag',text='Pool').role='POOL'
                 if any(o.get('gassar_role')=='POOL' for o in scene.objects):
-                    box.prop(scene,'gassar_pool_ripples')
-                    box.label(text='Place 3D cursor just above the water.')
-                    box.operator('gassar.capture_pool')
-                    box.prop(scene,'gassar_pool_capture',text='All pools')
-                    box.prop(scene,'gassar_pool_strength',slider=True)
-                    box.prop(scene,'gassar_pool_color')
-                    if scene.gassar_pool_strength==1:box.label(text='Lower reflection strength to mix in color.')
-                    box.prop(scene,'gassar_pool_saturation',slider=True)
-                    row=box.row(align=True)
-                    row.operator('gassar.pool_style',text='Lagoon').action='LAGOON'
-                    row.operator('gassar.pool_style',text='Turquoise').action='TURQUOISE'
-                    row.operator('gassar.pool_style',text='Reset color').action='RESET'
-                    box.prop(scene,'gassar_pool_lagoon')
-                    box.prop(scene,'gassar_pool_alpha',slider=True)
-                    box.operator('gassar.pool_style',text='Preview Cubemap').action='PREVIEW'
-                    box.label(text='Return to 3D View with Shift F5.')
-                    box.prop(scene,'gassar_pool_details',toggle=True)
-                    if scene.gassar_pool_details:
-                        box.prop(scene,'gassar_pool_tile')
+                    area.label(text='Presets for all pools',icon='PRESET')
+                    grid=area.grid_flow(columns=2,align=True)
+                    for key,style in POOL_STYLES.items():
+                        grid.operator('gassar.pool_style',text=style[0]).action=key
+                    box=section(area,'pool_shader','Tint & opacity',False,icon='COLOR')
+                    if box:
+                        row=box.row(align=True)
+                        row.operator('gassar.pool_style',text='Night Lagoon').action='NIGHT'
+                        row.operator('gassar.pool_style',text='Original').action='ORIGINAL'
+                        box.prop(scene,'gassar_pool_tint')
+                        box.prop(scene,'gassar_pool_brightness',slider=True)
+                        box.prop(scene,'gassar_pool_alpha',slider=True)
+                        box.label(text='Shader tint appears in game',icon='INFO')
+                    box=section(area,'pool_motion','Waves & motion',icon='MOD_WAVE')
+                    if box:
+                        box.prop(scene,'gassar_pool_ripples')
+                        box.prop(scene,'gassar_pool_tile',text='Wave size')
+                        box.prop(scene,'gassar_pool_speed')
+                        if scene.gassar_pool_speed:
+                            box.prop(scene,'gassar_pool_direction')
+                            box.label(text='Experimental motion in game only')
+                            if not scene.gassar_pool_ripples:box.label(text='Raise ripple strength to see motion')
                         box.prop(scene,'gassar_pool_subdivide')
-                box.label(text='Applied on PC export')
-            box=section(layout,'lights','07  Lighting & Shadows',True)
-            if box:
-                box.label(text='Viewport preview')
-                flat=context.space_data.as_pointer() in preview._flat_views if context.area and context.area.type=='VIEW_3D' else False
-                if flat:box.operator('gassar.flat_view',text='Restore View')
-                else:
-                    box.operator('gassar.flat_view',text='Fixed Studio Lighting',icon='LIGHT_SUN').studio=True
-                    box.operator('gassar.flat_view',text='Unlit Textures',icon='TEXTURE').studio=False
-                box.prop(scene,'gassar_preview_ev')
-                box.prop(scene,'gassar_preview_shadows')
-                box.prop(scene,'gassar_hide_copies')
-                enabled=bool(scene.get(preview.TAG))
-                nav=context.area and context.area.type=='VIEW_3D' and (scene.session_uid,context.space_data.as_pointer()) in preview._navigation_views
-                box.operator('gassar.navigation_view',text='Restore Previous View' if nav else 'Stable View (Keep Lights)')
-                box.operator('gassar.preview_light',text='Stable Preview',icon='LIGHT_SUN').stable=True
-                box.operator('gassar.preview_light',text='Refresh Preview' if enabled else 'Preview Lighting')
-                if enabled:box.operator('gassar.preview_light',text='Remove Preview Lighting').remove=True
-                box.label(text='Lighting presets')
-                box.operator('gassar.soft_light')
-                box.operator('gassar.night')
-                box.prop(scene,'gassar_night')
-                if scene.gassar_night:
-                    box.prop(scene,'gassar_dark_project')
-                    if scene.gassar_dark_project:box.label(text='House of the Dead night sky')
-                box.label(text='Materials')
-                box.prop(scene,'gassar_opacity')
-                box.prop(scene,'gassar_source_normals')
-                if obj and obj.type=='MESH' and obj.active_material:
-                    box.label(text='Material: '+obj.active_material.name)
-                    box.prop(obj.active_material,'gassar_black_tint')
-                if not scene.gassar_native_shadows:box.prop(scene,'gassar_daylight')
-                if scene.gassar_daylight or scene.gassar_native_shadows:
-                    box.prop(scene,'gassar_daylight_strength')
-                if not scene.gassar_sea_sky:
-                    box.prop(scene,'gassar_cloud_sky')
-                    if scene.gassar_cloud_sky:box.prop(scene,'gassar_sky_ev')
-                box.label(text='Baked lighting')
-                box.prop(scene,'gassar_exposure')
-                box.prop(scene,'gassar_ambient')
-                box.label(text='Shadows')
-                box.prop(scene,'gassar_native_shadows',text='Native PC shadows')
-                if scene.gassar_native_shadows:
-                    box.prop(scene,'gassar_shadow_details',toggle=True)
-                    if scene.gassar_shadow_details:
-                        box.prop(scene,'gassar_shadow_proxy',text='Compact shadow proxies')
-                        box.prop(scene,'gassar_local_shadows',text='Local shadow groups')
-                        box.prop(scene,'gassar_shadow_grid')
-                        box.prop(scene,'gassar_shadow_offset')
-                        box.label(text='Directional lights on, shadow bake off')
-                else:box.prop(scene,'gassar_bake_shadow')
+                    box=section(area,'pool_reflections','Pool reflections',icon='TEXTURE')
+                    if box:
+                        box.label(text='Place cursor above water',icon='PIVOT_CURSOR')
+                        box.operator('gassar.capture_pool',icon='CAMERA_DATA')
+                        box.prop(scene,'gassar_pool_capture',text='Cubemap')
+                        row=box.row(align=True)
+                        row.operator('gassar.pool_style',text='Lagoon').action='LAGOON'
+                        row.operator('gassar.pool_style',text='Turquoise').action='TURQUOISE'
+                        row.operator('gassar.pool_style',text='Reset').action='RESET'
+                        box.prop(scene,'gassar_pool_strength',slider=True)
+                        color=box.row()
+                        color.enabled=scene.gassar_pool_strength<1
+                        color.prop(scene,'gassar_pool_color',text='Mix color')
+                        if not color.enabled:box.label(text='Lower reflection to mix color',icon='INFO')
+                        box.prop(scene,'gassar_pool_saturation',slider=True)
+                        box.prop(scene,'gassar_pool_lagoon')
+                        box.operator('gassar.pool_style',text='Preview Cubemap',icon='IMAGE_DATA').action='PREVIEW'
+                        box.label(text='Shift F5 returns to 3D View')
+            area=section(layout,'lights','07  Lighting & Shadows',True)
+            if area:
+                box=section(area,'lighting','Track lighting',False,icon='LIGHT_SUN')
+                if box:
+                    box.operator('gassar.soft_light')
+                    box.operator('gassar.night')
+                    box.prop(scene,'gassar_night')
+                    if not scene.gassar_native_shadows:box.prop(scene,'gassar_daylight')
+                    if scene.gassar_daylight or scene.gassar_native_shadows:
+                        box.prop(scene,'gassar_daylight_strength')
+                    box.prop(scene,'gassar_exposure')
+                    box.prop(scene,'gassar_ambient')
+                    box.prop(scene,'gassar_sea_lighting')
+                box=section(area,'lamps','Track lamps',True,icon='LIGHT_POINT')
+                if box:
+                    draw_track_lamps(box,context)
+                box=section(area,'shadows','Shadows',True,icon='SHADING_SOLID')
+                if box:
+                    box.prop(scene,'gassar_native_shadows',text='Native PC shadows')
+                    if scene.gassar_native_shadows:
+                        box.prop(scene,'gassar_shadow_details',toggle=True)
+                        if scene.gassar_shadow_details:
+                            box.prop(scene,'gassar_shadow_proxy',text='Compact shadow proxies')
+                            box.prop(scene,'gassar_local_shadows',text='Local shadow groups')
+                            box.prop(scene,'gassar_shadow_grid')
+                            box.prop(scene,'gassar_shadow_offset')
+                            box.label(text='Directional lights on, shadow bake off')
+                    else:box.prop(scene,'gassar_bake_shadow')
+                box=section(area,'light_preview','Viewport preview',True,icon='HIDE_OFF')
+                if box:
+                    flat=context.space_data.as_pointer() in preview._flat_views if context.area and context.area.type=='VIEW_3D' else False
+                    if flat:box.operator('gassar.flat_view',text='Restore View')
+                    else:
+                        box.operator('gassar.flat_view',text='Fixed Studio Lighting',icon='LIGHT_SUN').studio=True
+                        box.operator('gassar.flat_view',text='Unlit Textures',icon='TEXTURE').studio=False
+                    box.prop(scene,'gassar_preview_ev')
+                    box.prop(scene,'gassar_preview_shadows')
+                    box.prop(scene,'gassar_hide_copies')
+                    enabled=bool(scene.get(preview.TAG))
+                    nav=context.area and context.area.type=='VIEW_3D' and (scene.session_uid,context.space_data.as_pointer()) in preview._navigation_views
+                    box.operator('gassar.navigation_view',text='Restore Previous View' if nav else 'Stable View (Keep Lights)')
+                    box.operator('gassar.preview_light',text='Stable Preview',icon='LIGHT_SUN').stable=True
+                    box.operator('gassar.preview_light',text='Refresh Preview' if enabled else 'Preview Lighting')
+                    if enabled:box.operator('gassar.preview_light',text='Remove Preview Lighting').remove=True
             scenery.draw(layout,context)
             box=section(layout,'particles','09  Particles',True)
             if box:
                 from . import particles
                 particles.draw(box,context)
-            box=section(layout,'map_export','10  Checks & Export',False)
+            box=section(layout,'weather','10  Weather & Atmosphere',True)
             if box:
-                box.label(text='Preflight checks')
+                from . import weather
+                weather.draw(box,scene)
+            box=section(layout,'map_export','11  Checks & Export',False)
+            if box:
+                box.label(text='Preflight checks',icon='CHECKMARK')
                 box.operator('gassar.texture_issues',icon='IMAGE_DATA')
                 box.operator('gassar.check_course',text='Quick Route Check',icon='CURVE_DATA').route_only=True
                 box.operator('gassar.check_course',icon='CHECKMARK').route_only=False
+                box.separator()
+                box.label(text='PC export',icon='EXPORT')
+                if scene.gssar_weather.enabled:box.label(text='Keep atmosphere JSON with ZIF',icon='INFO')
                 native=box.column(align=True)
                 native.enabled=not scene.gassar_collision32
                 if scene.gassar_collision32:box.label(text='32-bit source only. PC requires 16-bit.',icon='INFO')
-                native.operator('gassar.native_course',text='Export CPU Race (4 files)',icon='EXPORT').cpu_race=True
+                native.operator('gassar.native_course',text='Export CPU Race (5 files)' if scene.gssar_weather.enabled else 'Export CPU Race (4 files)',icon='EXPORT').cpu_race=True
                 native.operator('gassar.native_course',text='Export Standalone ZIF + ZIG',icon='EXPORT').cpu_race=False
                 box.operator('gassar.package',icon='EXPORT')
                 box.label(text='Old ghosts can conflict with new layouts',icon='INFO')
@@ -1558,11 +1611,21 @@ class GASSAR_OT_pool_capture(bpy.types.Operator):
         return {'FINISHED'}
 
 
+# Linear RGB, reflection mix, saturation, opacity, normal amplitude, repeat distance.
+POOL_STYLES={
+    'SEA':('Ocean',(.006,.16,.29),.65,1.25,204,.65,52),
+    'LAKE':('Lake',(.026,.12,.095),.72,.92,185,.24,42),
+    'SWIM':('Swimming pool',(.012,.43,.58),.42,1.15,155,.32,16),
+    'MIRROR':('Mirror water',(.02,.05,.08),1.,1.,255,0.,34),
+}
+
 class GASSAR_OT_pool_style(bpy.types.Operator):
     bl_idname='gassar.pool_style'
     bl_label='Pool reflection settings'
     bl_options={'UNDO'}
-    action:EnumProperty(items=[('LAGOON','Lagoon','Blue-green reflections with 73% pool opacity'),('TURQUOISE','Turquoise',''),('RESET','Reset',''),('PREVIEW','Preview','')])
+    action:EnumProperty(items=[(k,v[0],'Set pool appearance and reset flow speed') for k,v in POOL_STYLES.items()]+[('LAGOON','Lagoon','Blue-green reflections with 73% pool opacity'),('TURQUOISE','Turquoise',''),('RESET','Reset',''),('PREVIEW','Preview',''),
+        ('NIGHT','Night Lagoon','Use a turquoise shader tint and full opacity, keeping the current reflection'),
+        ('ORIGINAL','Original','Reset shader tint and brightness only. Opacity and reflections stay unchanged')])
 
     def execute(self,context):
         scene=context.scene
@@ -1575,6 +1638,22 @@ class GASSAR_OT_pool_style(bpy.types.Operator):
             area=context.area
             area.type='IMAGE_EDITOR'
             area.spaces.active.image=image
+        elif self.action in {'NIGHT','ORIGINAL'}:
+            night=self.action=='NIGHT'
+            scene.gassar_pool_tint=(.015,.29,.32) if night else (.1405,)*3
+            scene.gassar_pool_brightness=1
+            if night:scene.gassar_pool_alpha=1
+        elif self.action in POOL_STYLES:
+            _,rgb,mix,sat,alpha,ripples,tile=POOL_STYLES[self.action]
+            scene.gassar_pool_color=rgb
+            scene.gassar_pool_strength=mix
+            scene.gassar_pool_saturation=sat
+            scene.gassar_pool_alpha=alpha/255
+            scene.gassar_pool_ripples=ripples
+            scene.gassar_pool_tile=tile
+            scene.gassar_pool_subdivide=True
+            scene.gassar_pool_lagoon=False
+            scene.gassar_pool_speed=0
         elif self.action=='LAGOON':
             scene.gassar_pool_color=(.058206707239151,.16511687636375427,.5399840474128723)
             scene.gassar_pool_strength=.35
@@ -1594,7 +1673,147 @@ class GASSAR_OT_pool_style(bpy.types.Operator):
 classes=(GASSAR_OT_pool_style,GASSAR_OT_pool_capture,GASSAR_OT_reset_zone,GASSAR_OT_texture_issues,GASSAR_OT_drift_guide,GASSAR_OT_show_models,GASSAR_OT_race_object,GASSAR_OT_branch,GASSAR_OT_resample,GASSAR_OT_start,GASSAR_OT_preview_grid,GASSAR_OT_check_course,GASSAR_OT_native,GASSAR_OT_scratch,GASSAR_OT_package,GASSAR_OT_new_course,GASSAR_OT_waypoint,GASSAR_OT_tag,GASSAR_OT_route,GASSAR_OT_item,GASSAR_PT_builder)
 
 
+class GSSAR_OT_track_lamp(bpy.types.Operator):
+    bl_idname='gassar.track_lamp'
+    bl_label='Add track light'
+    bl_description='Place a combined scenery and racer light six units above the cursor'
+    bl_options={'REGISTER','UNDO'}
+
+    def execute(self,context):
+        scene=context.scene
+        data=bpy.data.lights.new('Track Light','POINT')
+        data.color=(1,.32,.04)
+        data.energy=950
+        data.use_custom_distance=True
+        data.cutoff_distance=40
+        obj=bpy.data.objects.new('Track Light',data)
+        scene.collection.objects.link(obj)
+        obj.location=scene.cursor.location
+        obj.location.z+=6
+        obj.gssar_track_light=True
+        for other in context.selected_objects:other.select_set(False)
+        obj.select_set(True)
+        context.view_layer.objects.active=obj
+        return {'FINISHED'}
+
+
+class GSSAR_OT_local_power(bpy.types.Operator):
+    bl_idname='gassar.local_power'
+    bl_label='Set 950 W'
+    bl_description='Set local power to the reference track light strength. Also changes export intensity for enabled point lights'
+    bl_options={'REGISTER','UNDO'}
+
+    @classmethod
+    def poll(cls,context):
+        o=context.active_object
+        return o and o.type=='LIGHT' and o.data.type!='SUN' and not o.get(preview.TAG)
+
+    def execute(self,context):
+        context.active_object.data.energy=950
+        return {'FINISHED'}
+
+
+class GSSAR_OT_focus_lamp(bpy.types.Operator):
+    bl_idname='gassar.focus_lamp'
+    bl_label='Reset light above cursor'
+    bl_description='Move selected light 6 units above cursor, aim down and restore 950 W, zero exposure and 40 unit reach. Keeps colour and type. Limits viewport far clip to 50000 during preview'
+    bl_options={'REGISTER','UNDO'}
+
+    @classmethod
+    def poll(cls,context):
+        return GSSAR_OT_local_power.poll(context) and context.area and context.area.type=='VIEW_3D'
+
+    def execute(self,context):
+        obj=context.active_object
+        if obj.data.users>1:obj.data=obj.data.copy()
+        data=obj.data
+        matrix=obj.matrix_world.copy()
+        matrix.identity()
+        matrix.translation=context.scene.cursor.location
+        matrix.translation.z+=6
+        obj.matrix_world=matrix
+        data.energy=950
+        data.exposure=0
+        data.use_custom_distance=True
+        data.cutoff_distance=40
+        if data.type=='AREA':data.size=2
+        else:data.shadow_soft_size=.25
+        if data.type=='SPOT':data.spot_size=1.57
+        bpy.ops.gassar.preview_light()
+        preview.focus_view(context)
+        return {'FINISHED'}
+
+
+class GSSAR_OT_fit_spot(bpy.types.Operator):
+    bl_idname='gassar.fit_spot'
+    bl_label='Convert to fitted Point'
+    bl_description='Replace this Spot with its PC point approximation for preview. Undo to restore the cone'
+    bl_options={'REGISTER','UNDO'}
+
+    def execute(self,context):
+        obj=context.active_object
+        if not obj or obj.type!='LIGHT' or obj.data.type!='SPOT':return {'CANCELLED'}
+        try:position,radius,surface=TrackBuilder.spot_point(context,obj)
+        except ValueError as exc:
+            self.report({'ERROR'},str(exc))
+            return {'CANCELLED'}
+        if obj.data.users>1:obj.data=obj.data.copy()
+        obj.data.type='POINT'
+        obj.data.use_custom_distance=True
+        obj.data.cutoff_distance=radius
+        obj.data.shadow_soft_size=.25
+        obj.data.exposure=0
+        matrix=obj.matrix_world.copy()
+        matrix.translation=position
+        obj.matrix_world=matrix
+        self.report({'INFO'},f'Point over {surface}, reach {radius:.1f}. Undo to restore Spot.')
+        return {'FINISHED'}
+
+
+def draw_track_lamps(box,context):
+    row=box.row()
+    row.operator('gassar.track_lamp',icon='LIGHT_POINT')
+    row.enabled=context.mode=='OBJECT'
+    obj=context.active_object
+    if not obj or obj.type!='LIGHT':
+        box.label(text='Places light 6 units above cursor')
+        return
+    if obj.get(preview.TAG):
+        box.label(text='Preview sun controlled by GSSAR')
+        return
+    data=obj.data
+    box.prop(data,'type',expand=True)
+    box.prop(data,'color')
+    box.prop(data,'energy')
+    if data.type!='SUN':
+        box.operator('gassar.local_power')
+        box.operator('gassar.focus_lamp')
+        box.prop(data,'exposure',text='Preview EV')
+        if data.type!='AREA':box.prop(data,'shadow_soft_size',text='Source radius')
+        if data.type in {'POINT','SPOT'} and obj.gssar_track_light:
+            box.label(text='EV and source radius are preview only')
+        box.prop(data,'use_custom_distance')
+        if data.use_custom_distance or (data.type in {'POINT','SPOT'} and obj.gssar_track_light):
+            box.prop(data,'cutoff_distance',text='Light reach' if data.use_custom_distance else 'Export reach')
+    if data.type=='SPOT':
+        box.prop(data,'spot_size')
+        box.prop(data,'spot_blend')
+    if data.type=='AREA':box.prop(data,'size')
+    if data.type in {'POINT','SPOT'}:
+        box.prop(obj,'gssar_track_light')
+        if data.type=='SPOT' and obj.gssar_track_light:
+            box.label(text='PC uses one point at beam hit',icon='INFO')
+            box.operator('gassar.fit_spot')
+        if obj.gssar_track_light:box.label(text='Export CPU Race for vehicle lighting')
+    else:box.label(text='Preview only. Use Point or Spot.',icon='INFO')
+
+
 def register():
+    bpy.utils.register_class(GSSAR_OT_local_power)
+    bpy.utils.register_class(GSSAR_OT_focus_lamp)
+    bpy.utils.register_class(GSSAR_OT_fit_spot)
+    bpy.utils.register_class(GSSAR_OT_track_lamp)
+    bpy.types.Object.gssar_track_light=bpy.props.BoolProperty(name='Light track and racers',description='Export Point or approximate Spot unless disabled for rendering')
     from . import measure,CourseTools
     bpy.types.Object.gssar_moving_box=BoolProperty(name='Moving Hazard',
         description='Register a rigid animated Scenery mesh as a hit hazard in Single Race. Absent in Time Trial',default=False)
@@ -1611,6 +1830,11 @@ def register():
         obj['gssar_platform']=value==3
         obj['gssar_solid_wall']=value==4
 
+    bpy.types.Object.gssar_road_shadow=EnumProperty(name='Road caster',items=[
+        ('FULL','Existing settings','Keep the existing shadow and compact proxy settings'),
+        ('SIDES','Steep sides only','Cast from faces steeper than 60 degrees. Flat road and sand can still receive shadows'),
+        ('DECK','Recessed deck','Cast from steep sides and upward faces. Use on elevated roads and bridges')],default='FULL')
+    bpy.types.Object.gssar_road_recess=FloatProperty(name='Lower caster',description='Lower the invisible shadow mesh in game units. Larger offsets can detach shadows',min=0,max=3,default=.25,precision=2)
     bpy.types.Object.gssar_collision_mode=EnumProperty(name='Collision behaviour',items=[
         ('VISUAL','Visual Only','Play the animation without a moving collider',0),
         ('HAZARD','Moving Hazard','Cause a hit in Single Race. Hidden in Time Trial',1),
@@ -1667,6 +1891,7 @@ def register():
     bpy.utils.register_class(GASSAR_OT_soft_light)
     bpy.utils.register_class(GASSAR_OT_night)
     bpy.types.Scene.gassar_opacity=BoolProperty(name='Material and vertex opacity',description='Export multiplied texture, vertex and material alpha with PC blending. Fully transparent faces remain in collision',default=False)
+    bpy.types.Scene.gssar_sky_reflections=BoolProperty(name='Sky reflections',description='Embed a reflection mesh from your static Sky or a generated day or night dome. Skips the loader reflection donor',default=True)
     bpy.types.Scene.gassar_night=BoolProperty(name='Night sky and baked emission',description='Change the generated sky and approximate compatible emission maps in the diffuse texture',default=False)
     bpy.types.Scene.gassar_source_normals=BoolProperty(name='Use Blender normals',description='Preserve smooth shading, custom normals and sharp edges. Disable for flat triangle shading',default=True)
     bpy.types.Material.gassar_black_tint=BoolProperty(name='Ignore black vertex tint',description='For textured materials only. Replace pure black vertex multipliers with white on export. Affects all users of this material',default=False)
@@ -1708,7 +1933,7 @@ def register():
     s.gassar_width=FloatProperty(name='Road width',default=18,min=1,max=500)
     s.gassar_item=IntProperty(name='Item box index',min=0,default=0)
     s.gassar_environment=StringProperty(name='Environment source',subtype='FILE_PATH',description='Choose SeasideHill_Easy.zif beside its .zig or a legacy Scene.blend. Pools work without either')
-    s.gassar_dark_project=StringProperty(name='Night scene',subtype='FILE_PATH',description='Optional HouseOfTheDead_Easy Scene.blend for the original night sky. Leave empty for generated sky')
+
     s.gassar_preview_shadows=BoolProperty(name='Preview sun shadows',description='Enable Blender sun shadows on sync. Leave off to avoid Eevee shadow flicker while orbiting',default=False)
     s.gassar_hide_copies=BoolProperty(name='Hide duplicate scenery',description='Hide matching unselected scenery meshes in the current view layer on sync. Disable and sync to restore',default=True)
     s.gassar_sea_sky=BoolProperty(name='Original midday sky',description='Use the two original dome meshes instead of a generated sky')
@@ -1723,16 +1948,29 @@ def register():
         description='Mix water color at zero with the reflection at one. Does not change transparency')
     s.gassar_pool_saturation=FloatProperty(name='Reflection saturation',default=1,min=0,max=3,
         description='Zero for grayscale, one for original colors')
+    s.gassar_pool_speed=FloatProperty(name='Flow speed',description='Texture repeats per second along each active axis, rounded to whole frames at 30 Hz. Zero disables animation',default=0,min=0,max=2,precision=3)
+    s.gassar_pool_direction=EnumProperty(name='UV direction',items=[(k,k,'Texture offset direction') for k in ('+U','-U','+V','-V','+U +V','+U -V','-U +V','-U -V')])
     s.gassar_pool_details=BoolProperty(name='Advanced pool settings',default=False)
     s.gassar_pool_ripples=FloatProperty(name='Pool ripple strength',description='Reduce distortion in the two pool normal maps. 1 uses the original maps',subtype='FACTOR',min=0,max=1,default=.4)
     s.gassar_pool_tile=FloatProperty(name='Pool tile size',description='Game units per texture repeat. The previous exporter used 64',min=4,max=256,default=34)
     s.gassar_pool_subdivide=BoolProperty(name='Subdivide pools',description='Split long edges on export only. Keeps the surface height unchanged',default=True)
     s.gassar_pool_lagoon=BoolProperty(name='Lagoon tint',default=False,description='Apply a blue-green tint after mixing reflections')
+    s.gassar_pool_tint=bpy.props.FloatVectorProperty(name='Water Tint',subtype='COLOR',
+        description='Add colour to all Pool surfaces before fog. Independent of cubemap colour',
+        min=0,max=1,default=(.1405,)*3)
+    s.gassar_pool_brightness=FloatProperty(name='Water Brightness',
+        description='Scale the shader tint only. Zero removes the added colour and keeps reflections',
+        min=0,max=4,default=1)
     s.gassar_pool_alpha=FloatProperty(name='Pool opacity',description='Zero hides the pool surface. Higher values obscure geometry below the water',subtype='FACTOR',min=0,max=1,default=127/255)
     s.gassar_slot=StringProperty(name='Native material',description='Original mesh ID such as 4.1054, material or texture name. Leave blank for automatic matching')
 
 
 def unregister():
+    del bpy.types.Object.gssar_track_light
+    bpy.utils.unregister_class(GSSAR_OT_local_power)
+    bpy.utils.unregister_class(GSSAR_OT_focus_lamp)
+    bpy.utils.unregister_class(GSSAR_OT_fit_spot)
+    bpy.utils.unregister_class(GSSAR_OT_track_lamp)
     del bpy.types.Scene.gassar_ai_pavement
     del bpy.types.Scene.gassar_cpu_drift
     del bpy.types.Scene.gassar_manual_drift
@@ -1741,6 +1979,8 @@ def unregister():
     CourseTools.unregister()
     del bpy.types.Object.gssar_box_scale,bpy.types.Object.gssar_box_offset
     del bpy.types.Object.gssar_wall_thickness
+    del bpy.types.Object.gssar_road_shadow
+    del bpy.types.Object.gssar_road_recess
     del bpy.types.Object.gssar_collision_mode
     del bpy.types.Object.gssar_moving_box
     del bpy.types.Object.gassar_motion
@@ -1749,8 +1989,7 @@ def unregister():
     measure.unregister()
     del bpy.types.Scene.gassar_preview_shadows
     del bpy.types.Scene.gassar_hide_copies
-    del bpy.types.Scene.gassar_dark_project
-    for prop in ('preview_ev','shadow_details','pool_capture','pool_strength','pool_color','pool_saturation','pool_details','pool_ripples','pool_tile','pool_subdivide','pool_alpha'):
+    for prop in ('preview_ev','shadow_details','pool_capture','pool_strength','pool_color','pool_saturation','pool_details','pool_ripples','pool_tile','pool_subdivide','pool_alpha','pool_tint','pool_brightness','pool_speed','pool_direction','pool_lagoon'):
         delattr(bpy.types.Scene,'gassar_'+prop)
     bpy.utils.unregister_class(preview.GASSAR_OT_preview_light)
     bpy.utils.unregister_class(preview.GASSAR_OT_navigation_view)
@@ -1785,6 +2024,7 @@ def unregister():
     del bpy.types.Scene.gassar_straight_width
     del bpy.types.Scene.gassar_fit_progress
     del bpy.types.Scene.gassar_progress_limit
+    del bpy.types.Scene.gssar_sky_reflections
     del bpy.types.Scene.gassar_night
     del bpy.types.Scene.gassar_opacity
 

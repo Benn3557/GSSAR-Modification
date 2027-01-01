@@ -1,0 +1,29 @@
+GSSAR 3.0 | Windows x64 | Blender add-on 1.69.2
+Changes since Release 2
+
+Track Builder
+Open GSSAR Map > Track Builder. All eleven standalone sections have icons.
+Find material export settings in 02, sky and water in 06, track lighting
+and viewport previews in 07, weather in 10 and checks and export in 11.
+
+Water and skies
+Choose Pool for the Ocean, Lake, Swimming pool and Mirror water presets.
+Night Lagoon adds a teal tint at full opacity. Adjust Water Brightness
+without changing the road lights. Flow is experimental. Lagoon reflections
+now preserve opaque pixels. Flip vertically in game corrects an upside-down
+custom sky on export.
+
+Materials and animation
+Preview material effects, combine normal maps and highlights, animate
+glow or texture coordinates and try reflective glass. The animation
+manager supports editable motion presets, live preview and saved poses.
+
+Weather and export
+The Custom Track Loader is not public and is not included. The game cannot
+read .atmosphere.json directly. To share a standard CPU race, turn off
+Export atmosphere in 10 before exporting four files in 11. Use 09 Particles
+for independent visual rain or snow. Saving stops Blender weather preview.
+See the Quick Manual for the optional loader workflow and weather zones.
+
+This release updates the Blender add-on, supporting Python modules and
+manuals. The Windows executables are unchanged from Release 2.

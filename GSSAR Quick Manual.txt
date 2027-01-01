@@ -1,10 +1,10 @@
 GSSAR Blender Quick Manual
-Version 1.49.0 | Blender 5.3 | Sonic & SEGA All-Stars Racing for PC
+Version 1.69.2 | Blender 5.3 | Sonic & SEGA All-Stars Racing for PC
 
 00. Where to start
 
 - Install the add-on
-In Blender, open Edit > Preferences > Add-ons. Use the menu at the top right and choose Install from Disk. Select GSSAR-Blender-1.49.0.zip without unpacking it. Enable GSSAR PC ZIF / ZIG Export. Restart Blender if an older version was running.
+In Blender, open Edit > Preferences > Add-ons and choose Install from Disk. Select GSSAR-Blender-1.69.2.zip or the GSSAR-Blender.zip included in the Windows package. Leave the ZIP packed. Enable GSSAR PC ZIF / ZIG Export. Restart Blender after upgrading.
 
 - Find the controls
 Move your mouse over the 3D Viewport and press N. Choose GSSAR Map > Track Builder. Click Help - Quick Manual at the top to open this guide offline. Click a heading to expand it. If a button is missing, return to Object Mode and select the object you want to edit.
@@ -13,7 +13,7 @@ Move your mouse over the 3D Viewport and press N. Choose GSSAR Map > Track Build
 New Course from Scratch opens a fresh scene for a standalone track. Use Current Scene keeps your existing models. Save a copy first and mark unused meshes Ignore. If you opened a Studio project, its template controls differ from the standalone workflow below.
 
 - Make a first test loop
-Choose New Course from Scratch. Press Shift+A > Mesh > Circle. Open the last-operation panel with F9 and set 64 vertices, radius 50 and fill type Nothing. Leave the circle selected. In 01 choose Create Road and Fit Route. The generated road already has the Road role. Check it in 02. In 04 preview the grid. In 10 run Check Course and export a CPU race. Try one lap before adding scenery.
+Choose New Course from Scratch. Press Shift+A > Mesh > Circle. Open the last-operation panel with F9 and set 64 vertices, radius 50 and fill type Nothing. Leave the circle selected. In 01 choose Create Road and Fit Route. The generated road already has the Road role. Check it in 02. In 04 preview the grid. Leave Export atmosphere off in 10 for a standard build. In 11 run Check Course and export a CPU race. Try one lap before adding scenery.
 
 01. Route & Waypoints
 
@@ -36,6 +36,26 @@ Select the main route and enter Edit Mode to work on individual points. Start wi
 
 02. Surfaces
 
+- Reflective glass
+In Material Properties > GSSAR Material Effects, select Reflective Glass on a static mesh. Use an opaque base colour or image. The shader handles transparency. Reflection Strength adjusts the brightness of a built-in sky and horizon cubemap. It does not capture nearby scenery. Keep glass on a separate object from animated surfaces.
+
+- Texture motion and animated glow
+For moving textures open Track Builder > 02 Surfaces > Material Effects and Texture Motion or Material Properties > GSSAR Material Effects. Choose Standard > Texture Motion on a UV-mapped mesh with a base image. Set Visual animation to Auto. Scroll moves the image in the selected direction in tiles per second. Frames starts at the top left and reads across each row. Set Frame Count to the total number of frames and Sheet Rows to the number of rows. For eight frames in a 4 by 2 grid choose 8 and 2. Map the whole sheet across the face. Ping Pong returns without repeating the end frames.
+
+Rotate uses turns per second. Reverse with a negative value. UV Pivot (0.5, 0.5) is the centre. Add Scroll combines rotation or zoom with drift. Oscillate moves in the selected direction and back through the starting position. Zoom changes magnification around the pivot. Phase offsets the start of repeating movement. Use repeating textures.
+
+For a first test, choose frames 1 to 61 at 30 fps. Use Rotate at 0.5 turns per second or choose Glow > Glow Animation > Pulse at 1 cycle per second. Click Preview Material and play or scrub. Warning Flash uses On Time for the lit portion of each cycle. Flicker repeats an irregular pattern. Colour Fade blends to the second colour and back.
+
+Animated glow is experimental. Use a rigid opaque mesh, a flat colour or direct base image, and UVs within 0 to 1. Disable Normal. Under Combine you can add texture motion to Glow. Export bakes the colour and intensity into a sheet with 32 samples per glow cycle or up to 64 samples over the clip with moving textures. Each textured cell is 256 by 256 including padding. Brightness, contrast and fine detail can differ from the live preview. Short loops give smoother combined motion. Steady Glow keeps the original shader settings.
+
+The game loops the exported animation range at 30 samples per second. For a seamless two-second loop use frames 1 through 61 at 30 fps with 0.5 tiles per second or four cells at 2 fps. Choose No Preset to use existing Mapping node keys. Presets run on export and leave Blender keyframes unchanged.
+
+- Normal maps and combined effects
+Normal + Specular. Use an opaque static mesh with UVs. In Material Properties > GSSAR Material Effects select Normal + Specular. Without a specular mask or Metal, export supplies a black mask to prevent dark surfaces in game. Choose a tangent-space normal image and optionally a specular mask (white for highlights, black for matte). Set both images to Non-Color and use power-of-two dimensions from 4 to 4096. Both maps share the base UVs. Choose Preview Material and rotate the view under angled light. In 02 Surfaces choose Effect > Combine and toggle Normal, Metal and Glow. For static opaque surfaces, Normal + Metal exports a specular map using Specular Colour and Shininess. An optional mask modulates the colour. Metal + Glow uses an experimental PC emissive and specular material. With Normal enabled, Glow is baked into the base colour and remains affected by lighting. Scroll and Frames with effects are experimental on rigid opaque meshes. Set Visual animation to Auto. Verify in game before publishing. For different effects on one mesh, assign separate materials to different faces. Normal Channels defaults to Auto. Use DXT5nm (Alpha + Green) for packed PC normals or RGB for regular tangent maps. Unmodified packed DXT5 maps with complete mip chains can export without recompression. Try Flip Green if bumps look recessed. Check the result in game.
+
+In Material Properties > GSSAR Material Effects, choose Standard, Glow or Metal for a static opaque custom course surface. Assign a separate material to window faces. Start with a light base colour and 40% Glow intensity. Glow multiplies the base texture and does not illuminate nearby objects. Metal uses Specular Colour and Shininess for highlights. Check the exported course in game. Choose Preview Material to inspect the effect.
+
+- Assign a surface
 Select a mesh in Object Mode, then choose its role. Check the Role line after assigning it. Separate parts that need different behaviour.
 
 - Road and Barrier
@@ -48,7 +68,10 @@ Scenery displays the mesh. Collision only makes an invisible surface, useful und
 Choose a preset for grass, sand or other terrain. Inspect the joins with the road. Overlapping road and slowdown faces can make a car lose speed unexpectedly.
 
 - Textures
-Connect an Image Texture to the Principled BSDF Base Color and check the UV map in Material Preview. Bake procedural patterns to an image before export. Run Find Texture Issues in 10 if a material looks wrong.
+Connect an Image Texture to the Principled BSDF Base Color and check the UV map in Material Preview. Bake procedural patterns to an image before export. Run Find Texture Issues in 11 if a material looks wrong.
+
+- Material export settings
+In 02 Surfaces > Material export settings, choose Material and vertex opacity or Use Blender normals for the scene. Select a mesh with an active material to see Ignore black vertex tint. That switch affects all users of the material.
 
 03. Collision & Recovery
 
@@ -80,25 +103,80 @@ Check the resource status in 05. The add-on needs a matching original SeasideHil
 - Adjust placement
 Use G to move, R to rotate and Shift+D to duplicate. Keep scale at 1. Align boost pads with the road and driving direction. Test pickups in Single Race. For a moving gate, use Animations below.
 
-06. Environment & Water
+06. Sky & Water
+
+- Choose a water surface
+Select the water plane and assign Ocean or Pool. These roles provide visual water. Add a separate floor or recovery zone if a vehicle can fall in. Check pool transparency and ripples in the game. The Ocean button assigns the original ocean shader. For standalone water choose Pool, then pick Ocean, Lake, Swimming pool or Mirror water under Presets for all pools. These presets change all Pool surfaces and reset their flow speed.
+
+- Tint & opacity
+For turquoise water on a dark track, choose Night Lagoon. It applies a teal Water Tint and full Pool opacity while keeping the current reflection. Water Brightness scales the added tint without changing track or vehicle lights. Zero removes the added tint. Original restores the default shader tint and brightness. It keeps your current opacity and reflection. Check the result in game.
+
+- Waves & motion
+Use Pool ripple strength to control distortion and Wave size to change the distance between repeats. Flow speed is in repeats per second. Set it to zero for a static surface. Raise ripple strength above zero to see flow, then pick a direction. Flow is experimental and visible in game only. Subdivide pools splits long edges during export.
+
+- Pool reflections
+Place the 3D cursor just above open water and click Capture Pool Reflection. Save the project. All pools share one packed six-face reflection at 256 pixels per face. The capture samples visible track meshes, basic colours and diffuse UV textures with a daylight sky. Capture again after changing scenery. Shadows, transparency effects and moving objects may look different in game. Clear Cubemap to return to the default reflection.
+
+Choose Turquoise for a blue-green mix. Lagoon enables Lagoon tint and sets opacity to about 73%. Lower Reflection strength to blend in Mix color. Saturation affects the reflection before mixing. Reset clears the reflection colour adjustments and keeps the capture. Preview Cubemap shows the six faces before shader tint, lighting and fog. Press Shift F5 to return to the 3D View.
 
 - Resource status
-Use Turquoise for a blue-green pool or lower Reflection strength to mix in Water color. Saturation affects the reflection before mixing. Preview Cubemap opens the six exported faces in the Image Editor. Press Shift F5 to return. Reset color preserves the original capture. These controls affect all pools and leave transparency and Ocean unchanged. For custom Pool reflections, position the 3D cursor just above open water and choose Capture Pool Reflection. Save the project. All pools share one packed six-face reflection at 256 pixels per face. Capture again after changing scenery. Clear All pools to restore the default reflection. The capture samples visible track meshes, basic colors and diffuse UV textures with a daylight sky. It omits shadows, transparency effects, water and moving updates. Ocean is unchanged.
 
 Pool works without a Studio project or game assets. When no verified Seaside Hill Easy pair is found, the exporter generates ripple textures and a sky reflection. Custom captures work in either mode. Ocean and Original midday sky require the original PC SeasideHill_Easy.zif and matching .zig. Adapt racer lighting also needs the matching _PCRT_SH_Data pair. Choose the ZIF under Advanced source settings if automatic detection fails. Legacy Scene.blend paths still locate the pair in Source.
 
-- Ocean and Pool
-Select the water plane and assign Ocean or Pool. These roles provide visual water. Add a separate floor or recovery zone if a vehicle can fall in. Check pool transparency and ripples in the game.
+- Custom skies
+In 06 Sky & Water > Sky & reflections, choose Sky source. Existing sky keeps the original options. Panorama takes one 2:1 equirectangular image, such as 2048 x 1024. Six faces takes six equal square images. Look outward from the centre. Front faces +Y, right +X, back -Y and left -X, all with +Z up. For the top (+Z), image up points toward -Y. For the bottom (-Z), image up points toward +Y. Both have +X to the right.
+
+Choose the images using the file icons. Adjust Rotation and Sky exposure, then click Preview custom sky again after changes. Preview custom sky stops weather preview and shows the sharp background in Material Preview. Use 07 Lighting & Shadows > Viewport preview > Remove Preview Lighting to restore the previous world. Custom images override generated and original skies. Remove any tagged Sky mesh or choose Existing sky. Save or pack the source images with the Blender project. PC exports embed their own texture. If the sky is upside down in game, enable Flip vertically in game and export again. This changes the exported rows only, so the Blender preview stays the same.
+
+- Vehicle reflections
+Open Sky & reflections in 06. Sky reflections is on by default. The exporter embeds your static Sky mesh, custom skybox or a generated day or night dome. Reflection brightness (EV) adjusts only the reflection texture. Start at 0 and try +1 on dark tracks. Turning it off leaves vehicle reflections to the track installation method.
+
+Coverage controls which meshes the vehicle reflection pass draws. New Course from Scratch starts with Full Track, including roads, barriers and static opaque scenery. It skips moving meshes, collision helpers, water and meshes with blended slots. Existing tracks without a stored mode use Selected Objects to preserve their previous choices.
+
+Sky Only keeps the reflection pass small. In Selected Objects, select each desired mesh and tick Include in reflections. The flags stay saved when you switch modes.
+
+Reflection dome radius affects generated skies and custom image skyboxes in the reflection pass only. It leaves hand-built Sky meshes unchanged. The default is 3800 game units. Bay also worked at 760. Keep the route inside the dome centred at the origin.
+
+Click Measure reflections on an exportable course to count triangles and draws and estimate memory from the uncompressed CPU and GPU data with textures. This builds the reflection pass in memory. Rerun after edits. The figures exclude runtime overhead and do not predict frame rate. The Blender world preview shows the sky. Check vehicle reflections in game.
 
 07. Lighting & Shadows
 
+- Track lighting
+Use Track lighting for the day and night presets, exposure, ambient light and Adapt racer lighting. For a brighter pool on a night track, try Water Brightness in 06 before increasing the whole track's brightness.
+
+- Track lamps
+Place the 3D cursor on the road and choose Add track light in 07 Lighting & Shadows > Track lamps. The point light starts 6 units above the cursor. Select it to adjust colour, intensity (950 W gives game strength 0.95) and radius (40 by default). Move with G or duplicate with Shift+D. Click Preview Lighting for Material Preview with scene lights. Select a light to change type and power. Reset light above cursor moves the selected local light 6 units above the cursor, aims down, resets its scale, power, exposure, reach and size, and caps the viewport far clip at 50000 until Remove Preview Lighting. Source radius and preview EV only affect Blender. Light reach controls the game range. Enable Light track and racers for Point or Spot. Area and Sun are preview only. Aim Spot at the road and set Light reach beyond the surface. Export fits a single PC point above the first surface hit by the centre ray. Cone size and blend control its reach. A missed ray raises an error. For a closer preview choose Convert to fitted Point, then Undo to restore the Spot. Conversion changes the selected light and resets preview exposure. The game uses a round pool with possible spill beyond the cone. Power controls export brightness. Disable this option or disable rendering on the object to omit it. Export CPU Race for both scenery and vehicle lighting. The standalone pair only includes scenery lighting. Vehicle colour is sampled along the route, so very small lights between waypoints may be missed.
+
 - Preview the track
-Use Preview Lighting and Refresh Preview after changes. Unlit Textures helps identify texture problems. Restore View returns to the previous display. Viewport brightness changes only the Blender preview.
+Open Viewport preview. Use Preview Lighting and Refresh Preview after changes. Unlit Textures helps identify texture problems. Restore View returns to the previous display. Viewport brightness changes only the Blender preview.
+
+- Road shadows
+Enable Native PC shadows in 07 > Shadows. Select a static road mesh and find Road caster under Cast shadows in Surfaces. Existing settings preserves previous exports. Steep sides only keeps faces steeper than 60 degrees, including walls around raised bends. Recessed deck also keeps upward faces for bridges. Both use an opaque, double-sided shadow mesh. Lower caster moves only that mesh down by 0.25 game units by default. Excessive offsets can detach shadows. For a clean comparison leave Caster grid and Shadow offset at zero. Turn off Cast shadows on separate ground planes. Roads still receive shadows.
 
 - Check shadows
 Start with a daylight lap. Add shadows after the layout works. Check bridges and tunnels in game. Animated scenery can move away from a fixed shadow, so avoid baking a dark silhouette under a moving gate.
 
-08. Animations & Moving Collision
+08. Animations
+
+- Editable motion
+In Object Mode select a scenery mesh. Manual keys uses the current timeline frame. Choose All, Location, Rotation or Scale and an interpolation, then Add / Update. Remove Key affects the selected channels at that frame. Use the Graph Editor for finer control.
+
+For a first spin, choose frames 1 through 61 at 30 fps. Set the mesh origin at the axle, choose Spin and the rotation axis, then Generate Editable Keys. Cycles divides the export range into repeats. Reverse changes direction. Ping Pong adds a return leg. Use Undo before regenerating on occupied channels. Rotation presets require Euler rotation.
+
+Bob, Slide and Orbit use distance. Orbit starts at the current position. Swing and Sway use angle around the object origin. Follow Path adds a constraint and resets local location to zero. Use an unparented prop facing local +Y and a curve with Path Animation enabled. Choose Ping Pong for open paths.
+
+Play Current Keys Once plays the export range once in Blender. Esc restores the starting frame. In game the clip loops. Animation Manager lists animated meshes with export duration, generated playback pattern and collision mode. Select a row to edit the object.
+
+- Live preview
+Choose Start Live Preview on a free channel to start playback and adjust the preset while it moves. Press Space to pause or resume. Keep Keys finishes editing. Cancel restores the original pose. Manual curve edits stop automatic updates. Live keys are real Blender keys, so finish or cancel before saving or exporting. Earlier generated keys stay independent.
+
+- Restore original transform
+Save Original Transform records local location, rotation and scale on the selected object. The first GSSAR key insertion, preset generation or preview also saves them if no snapshot exists. Use Replace Saved Transform to change the reference. For existing animations, first move to the intended pose. Save the blend file to keep the reference.
+
+Finish Live Preview with Keep Keys or Cancel first. Restore Original Transform stops playback and restores the local values without changing keyframes. Animation resumes when the timeline moves. Constraints and parent motion can still affect the visible pose.
+
+- Playing object motion
+Start Live Preview plays the selected object preset and connects its controls to the motion. Pause or resume to inspect it. Keep Keys ends live editing. Play Current Keys Once runs existing motion over the export range and returns to the previous frame. It can take over from live playback. If there is no animation yet, choose Start Live Preview or key two different poses. These controls affect objects. For Scroll, Frames, Metal, Glow or Normal + Specular choose Preview Material in 02 Surfaces. Play or scrub for textures. Adjust effect settings live. Use a local Principled BSDF with unused preview inputs and a direct base image with an unconnected Vector for motion. Preview affects all users of the material. Stop before editing nodes. Saving, undo and course export stop preview. Material Preview shading stays enabled. Metal and Glow approximate game lighting.
 
 - Visual animation
 In GSSAR Map > Track Builder > 08 Animations, select a mesh under Scenery Clips. Auto uses the object's or parent's animation. Bake motion samples evaluated movement, including constraints. Static uses the current pose. Press Space to preview. A Road or Barrier with visual animation keeps fixed collision.
@@ -123,7 +201,7 @@ Visual Only adds no moving hitbox. Moving Hazard causes a hit in Single Race and
 - Track intro
 Under Track Intro use Add Shot from View or select a perspective camera and choose Use Selected Camera. Move and rotate the camera and use Key at each desired frame. Keep the lens fixed within a shot. Preview before exporting.
 
-09. Particles and route weather
+09. Particles
 
 - Cover a race route
 Open GSSAR Map > Track Builder > 09 Particles in Object Mode. Fit a closed main route first. Choose Add weather along route, pick Sky Stars, Rain or Snow, then set the spacing and width. Start with 85 m spacing and 96 m width. The tool places eight emitter points per area and follows the height and direction of the main loop.
@@ -149,21 +227,47 @@ The tested PC build shares 9,000 particle slots. Good is below 6,000. Moderate s
 - Check the game
 Export and drive a lap at speed. Watch for gaps when rounding corners. Emitters can restart after leaving visibility. Far lets them start earlier. The add-on does not prewarm particles. If weather starts too late, try a shorter fall or a lower starting height.
 
-10. Checks & Export
+10. Weather & Atmosphere
+
+- Sharing a track without the Custom Track Loader
+Leave Export atmosphere off for a standard four-file CPU race. The game cannot read .atmosphere.json directly. Applying custom fog, bloom, exposure and native snow requires the separate Custom Track Loader, which is not publicly available or included in this release. For rain or snow that travels with the track, use the emitters in 09 Particles. These visual effects work independently of the atmosphere JSON.
+
+- Preview without a loader
+Enable Export atmosphere to edit and preview the settings in Blender. Before sharing a standard build, turn it off and export again to a fresh folder. This keeps your settings in the Blender project. Removing the JSON from an existing export leaves the weather zone data in the course.
+
+- Choose an effect
+Each effect has its own mode. Stock uses the loader default. Fixed applies one value throughout the lap. Zones blends between Base and Inside zones. New scenes start with stock graphics and native snow off. Lap effects shows all four modes together. Edit effect selects which controls to display. For fog without snow, set Snow to Off and disable any separate snow emitters under Particles. For a glare test, choose Bloom and Zero Bloom Multipliers. Undo restores the previous settings.
+
+- Preview Weather
+Click Preview Weather and move Lap position to sample the effects without moving the camera. Blender approximates fog, bloom and colour grading. Static white dots represent snow density. The preview temporarily uses the scene compositor. Stop Preview restores the previous compositor and viewport settings. Saving also stops the preview. Stop it manually before rendering.
+
+- Multiple atmospheres
+Use Add BayBlend Fog Zones on a new setup for two stretches of mist that fade back to clear conditions. To create your own, select Fog and Zones. Edit atmosphere 1, 2 or 3, then assign that number to each zone below. Configure each effect separately. Base applies outside the zones. Match the start and end values of adjacent zones carefully to avoid abrupt changes. The lap slider samples the preview without moving the camera. Only the effects checked for a zone use its atmosphere.
+
+- Add a zone
+Choose Zones for one or more effects, then Add Zone. Start and End are percentages of lap distance from the first route point. An end below the start wraps across the finish. Fade is the percentage of the whole lap used at each end. For example, 10 to 40 with fade 5 reaches full strength at 15 and fades back from 35. Overlaps use the strongest blend for each effect. The first zone wins ties. Use enough waypoints to sample each fade. Alternate routes follow main route progress between split and merge.
+
+- Native snow
+For native snow only inside zones, choose Zones, set the base Snow intensity to 0 and set the selected atmosphere to 1. Enable Snow for each intended zone. Separate particle emitters still run.
+
+- Optional five-file export for loader users
+If you have the Custom Track Loader, keep Export atmosphere enabled. Export CPU Race creates a fifth file called TrackName.atmosphere.json. Keep it beside TrackName.zif and the other three files from that export. Select the main ZIF when adding or replacing the track. The loader applies the settings and resets omitted effects to stock. Replacing a track without JSON preserves its previous atmosphere.
+
+11. Checks & Export
 
 - Before exporting
 Save your .blend. Return to Object Mode. Run Quick Route Check for path edits. Run Find Texture Issues and Check Course before the final export. Read any messages and fix errors before continuing.
 
-- Export CPU Race (4 files)
-Choose an empty folder. Keep the main .zif and .zig together with the matching _PCRT_SH_Data.zif and .zig. Use all four files from the same export. Save each revision in a new folder so you can go back.
+- Export CPU Race
+For a standard build, turn off Export atmosphere in 10 and choose an empty folder in 11. Keep TrackName.zif, TrackName.zig, TrackName_PCRT_SH_Data.zif and TrackName_PCRT_SH_Data.zig together. Use files from the same export. Save each revision in a new folder. See 10 for the optional fifth file.
 
 - Other exports
 Export Standalone ZIF + ZIG writes the main pair and can include lighting. Export Course Source (.zip) is for sharing editable course data. Use the CPU race export for your first playable build.
 
-- Play a custom track
-Open Custom Track Loader. Use Prepare / Refresh if needed. Choose Add from ZIF and pick the main .zif, not the file ending in _PCRT_SH_Data. For an existing entry use Replace track build. Launch with Play via Steam and leave the loader open through restoration. Back up incompatible ghosts before reusing a slot.
+- Testing in game
+Export creates course files. Installing or registering tracks in the game is a separate step. Use a compatible track installation method and keep backups of the original files. The Custom Track Loader is separate from this release. Test a new layout with compatible ghost data.
 
-11. Studio, TSO & Grand Prix
+12. Studio, TSO & Grand Prix
 
 - Studio animation clips
 Open the Studio project and go to GSSAR Map > Track Builder > 03 Animations. Use Load Missing Animations for older projects. Select a clip, choose Edit Clip and key bones in Pose Mode. Existing Auto or Hit clips already have game triggers. A new clip name needs a trigger to play in the game.
@@ -174,7 +278,7 @@ Open the TSO sidebar in Object Mode. Import TSO keeps the original mission data.
 - Grand Prix
 Open Grand Prix > Cups & Race Order. Check the loaded order before changing races. Restore This Cup resets the selected cup. Missions using the same cup share changes, so keep a copy of the original mission data.
 
-12. Quick fixes
+13. Quick fixes
 
 - I cannot see the numbered sections
 Return to Object Mode, open GSSAR Map > Track Builder and choose New Course from Scratch or Use Current Scene. Check that you are in the main scene.
@@ -183,8 +287,13 @@ Return to Object Mode, open GSSAR Map > Track Builder and choose New Course from
 Check the Road role, gaps in the collision mesh and the Road and walls from route setting. Check the road height against the route and grid.
 
 - The gate moves but never hits
-Check Single Race with CPUs, Moving Hazard, the Scenery role and the installed add-on version. Confirm that Track Loader has the newest main ZIF. Test while the box is fully lowered.
+Check Single Race with CPUs, Moving Hazard, the Scenery role and the installed add-on version. Confirm that the game is using your latest export. Test while the box is fully lowered.
 
 - The track fails to load
 Check that all four files came from one export. Try the last working build. If you need help, include the add-on version, Blender version, race mode, exact error and a screenshot of the relevant panel.
 
+- The sky looks upside down
+Under 06 Sky & Water > Sky & reflections, enable Flip vertically in game for a custom panorama or six faces. Export again.
+
+- Weather appears in Blender only
+The game ignores .atmosphere.json on its own. See 10 for loader requirements and the particle options in 09.

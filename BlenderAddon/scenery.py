@@ -39,6 +39,14 @@ def init_range(obj,context):
         obj.gssar_end=context.scene.frame_end
 
 
+from . import material_motion
+from .material_motion import uv_sample as preset_sample
+
+
+def preset(mat):
+    return material_motion.uv_mode(mat)!='NONE' or material_motion.animated(mat)
+
+
 def timing(scene,obj=None,rig=None):
     owner=obj
     if obj and not obj.gssar_custom_range:
@@ -65,7 +73,7 @@ def fixed_geometry(context):
         if (o.type!='MESH' or not visual(o) or not has_collision(o) or o.gassar_motion=='STATIC'
                 or o.get('gassar_path') or o.get('gassar_wall_proxy')):continue
         rig=next((m.object for m in o.modifiers if m.type=='ARMATURE' and m.show_viewport),None)
-        if moving(o) or (rig and moving(rig)) or any(m and m.gssar_uv for m in o.data.materials):
+        if moving(o) or (rig and moving(rig)) or any(m and (m.gssar_uv or preset(m)) for m in o.data.materials):
             targets.append((timing(scene,o,rig)[0],o))
     if not targets:return {}
     original=scene.frame_current,scene.frame_subframe
@@ -199,13 +207,20 @@ def hitbox_scale(obj,settings):
 
 
 def bake(context):
+    from . import material_preview
+    material_preview.stop()
     scene=context.scene
     targets=[]
     rigs={}
     for o in scene.objects:
         if (o.type!='MESH' or o.get('gassar_path') or o.get('gassar_wall_proxy') or
-            not visual(o) or o.gassar_motion=='STATIC'):continue
-        slots=[i for i,m in enumerate(o.data.materials) if m and m.gssar_uv]
+            not visual(o)):continue
+        for mat in o.data.materials:
+            if mat and preset(mat):
+                error=material_preview.problem(o,mat)
+                if error:raise ValueError(f'{o.name} / {mat.name}: {error}')
+        if o.gassar_motion=='STATIC':continue
+        slots=[i for i,m in enumerate(o.data.materials) if m and (m.gssar_uv or preset(m))]
         rig=next((m.object for m in o.modifiers if m.type=='ARMATURE' and m.show_viewport),None)
         if o.gssar_moving_box:
             if rig or has_collision(o):
@@ -218,6 +233,8 @@ def bake(context):
             if o.gssar_actions:raise ValueError(o.name+': manage clips on the armature.')
             rigs[o]=rig
         for slot in slots:
+            mat=o.data.materials[slot]
+            if preset(mat):continue
             if not mapping(o.data.materials[slot]):raise ValueError(o.name+': connect a Mapping node to the diffuse image.')
         targets.append((o,source(rig or o),slots))
     cameras=shots(scene)
@@ -287,6 +304,10 @@ def bake(context):
                         if slots:
                             sample=[]
                             for slot in slots:
+                                material=obj.data.materials[slot]
+                                if preset(material):
+                                    sample.append(preset_sample(material,i/30))
+                                    continue
                                 node=mapping(evaluated.data.materials[slot])
                                 loc,rot,scale=[sock.default_value for sock in list(node.inputs)[1:]]
                                 if abs(rot.x)+abs(rot.y)>1e-6:raise ValueError('UV animation supports Z rotation only.')
@@ -436,6 +457,8 @@ def draw(layout,ctx):
         act.index=i
     scene=ctx.scene
     obj=ctx.active_object
+    from . import motion_keys
+    motion_keys.manager(ui,scene)
     ui.prop(scene,'gssar_show_hitboxes',icon='CUBE')
     ui.label(text='Playback range',icon='TIME')
     row=ui.row(align=True)
@@ -464,6 +487,7 @@ def draw(layout,ctx):
         texture_controls(ui,None,button)
         return
     box.label(text='Active object  '+obj.name)
+    motion_keys.draw(box,obj)
     button(box,'SNAP','Snap to Object')
     if obj.type=='MESH':
         box.prop(obj,'gassar_motion')
@@ -584,6 +608,8 @@ class GSSAR_OT_hitbox(bpy.types.Operator):
 
 
 def register():
+    from . import motion_keys
+    motion_keys.register()
     bpy.utils.register_class(GSSAR_Hitbox)
     bpy.utils.register_class(GSSAR_OT_hitbox)
     bpy.types.Object.gssar_extra_boxes=bpy.props.CollectionProperty(type=GSSAR_Hitbox)
@@ -602,6 +628,8 @@ def register():
 
 
 def unregister():
+    from . import motion_keys
+    motion_keys.unregister()
     del bpy.types.Object.gssar_extra_boxes
     bpy.utils.unregister_class(GSSAR_OT_hitbox)
     bpy.utils.unregister_class(GSSAR_Hitbox)
@@ -611,3 +639,4 @@ def unregister():
     del bpy.types.Material.gssar_uv,bpy.types.Object.gssar_actions
     bpy.utils.unregister_class(GSSAR_OT_course_motion)
     bpy.utils.unregister_class(GSSAR_SceneryClip)
+

@@ -82,16 +82,39 @@ def remove_water_copies(course):
     course['meshes']=keep
 
 
+def pool_flow(mesh,speed,direction):
+    # Whole texture repeats keep both normal layers continuous at loop boundaries.
+    frames=round(30/speed)
+    if frames>19999:raise ValueError('Pool flow is too slow. Use at least 0.002 or zero.')
+    u=int('+U' in direction)-int('-U' in direction)
+    v=int('+V' in direction)-int('-V' in direction)
+    motion=[[0,0,0,0,0,0,1,1,1,1]]*(frames+1)
+    uv=[[[u*t,v*t,0,1,1],[-v*t,u*t,0,1,1]] for t in np.linspace(0,1,frames+1)]
+    mesh.update(motion=motion,uv_slots=[0,1],clips=[dict(name='Auto',motion=motion,uv=uv)])
+
+
+def pool_shader(profile,tint,brightness):
+    """Scale the additive RGB term independently of the reflection texture."""
+    from .NativeCourse import name_hash
+    rgb=struct.pack('<3f',*(v*brightness for v in tint))
+    if rgb==struct.pack('<3f',.1405,.1405,.1405):
+        return
+    if profile['flags']!=0x1ab or len(profile['params'])!=14:
+        raise ValueError('Water tint requires the PC Pool material')
+    params=list(profile['params'])
+    params[6:9]=struct.unpack('<3I',rgb)
+    # The game can reuse compiled constants for materials sharing a key.
+    night=rgb==struct.pack('<3f',.015,.29,.32)
+    key='MistTealPool01' if night else 'PoolTint_'+rgb.hex()
+    profile.update(params=params,key=name_hash(key))
+
+
 def collect(course,scene):
     import bpy
     water={m['role'] for m in course['meshes']} & {'OCEAN','POOL'}
-    dark=bool(scene.gassar_night and scene.gassar_dark_project)
-    sky=scene.gassar_sea_sky and not dark
+    custom=scene.gssar_sky_source!='AUTO'
+    sky=scene.gassar_sea_sky and not custom
     lighting=scene.gassar_sea_lighting
-    if dark:
-        root=Path(bpy.path.abspath(scene.gassar_dark_project)).parent
-        read_project(course,root,set(),True,lighting,True)
-        lighting=False
     if not (sky or water or lighting):return
     if 'POOL' in water:
         course['pool_alpha']=round(scene.gassar_pool_alpha*255)
@@ -99,6 +122,8 @@ def collect(course,scene):
             if mesh['role']=='POOL':
                 mesh['subdivide']=scene.gassar_pool_subdivide
                 mesh['tile_size']=scene.gassar_pool_tile
+                if scene.gassar_pool_speed:
+                    pool_flow(mesh,scene.gassar_pool_speed,scene.gassar_pool_direction)
     from . import sources
     source=sources.resolve(scene,True)
     if not source and water=={'POOL'} and not sky and not lighting:
@@ -106,6 +131,7 @@ def collect(course,scene):
     else:
         read_project(course,source or sources.require(scene,True),water,sky,lighting,False,scene.gassar_pool_ripples)
     if 'POOL' in water:
+        pool_shader(course['environment']['POOL'],scene.gassar_pool_tint,scene.gassar_pool_brightness)
         key='PC:POOL_REFLECTRIGHT.TGA'
         course['textures'][key]=styled_pool(scene,bytes.fromhex(course['textures'][key])).hex()
         if scene.gassar_pool_capture:
@@ -391,6 +417,11 @@ def styled_pool(scene,template):
         colors=blocks[:,:2]
         r,g,b=colors>>11,(colors>>5)&63,colors&31
         colors[:]=((r//7)<<11)|((g*3//4+14)<<5)|(b*2//3+11)
+        # Tint can reverse the endpoints. Preserve BC1 four-colour mode by
+        # swapping them and remapping each selector (0 <-> 1, 2 <-> 3).
+        reverse=colors[:,0]<colors[:,1]
+        colors[reverse]=colors[reverse,::-1]
+        blocks[reverse,2:]^=0x5555
         # Equal endpoints put DXT1 in transparency mode. Select opaque index 0.
         blocks[colors[:,0]==colors[:,1],2:]=0
         data=blocks.tobytes()

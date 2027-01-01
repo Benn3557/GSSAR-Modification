@@ -1,10 +1,18 @@
 set(out "${CMAKE_CURRENT_LIST_DIR}/build")
 set(pkg "${out}/addon-package/gassar_pc")
+configure_file("${CMAKE_CURRENT_LIST_DIR}/SurfaceMaps.py" "${pkg}/SurfaceMaps.py" COPYONLY)
+configure_file("${CMAKE_CURRENT_LIST_DIR}/BlenderAddon/material_preview.py" "${pkg}/material_preview.py" COPYONLY)
+configure_file("${CMAKE_CURRENT_LIST_DIR}/BlenderAddon/material_effects.py" "${pkg}/material_effects.py" COPYONLY)
+configure_file("${CMAKE_CURRENT_LIST_DIR}/BlenderAddon/material_motion.py" "${pkg}/material_motion.py" COPYONLY)
 configure_file("${CMAKE_CURRENT_LIST_DIR}/BlenderAddon/__init__.py" "${pkg}/__init__.py" COPYONLY)
 configure_file("${CMAKE_CURRENT_LIST_DIR}/BlenderAddon/particles.py" "${pkg}/particles.py" COPYONLY)
+configure_file("${CMAKE_CURRENT_LIST_DIR}/BlenderAddon/weather_view.py" "${pkg}/weather_view.py" COPYONLY)
+configure_file("${CMAKE_CURRENT_LIST_DIR}/BlenderAddon/skybox.py" "${pkg}/skybox.py" COPYONLY)
+configure_file("${CMAKE_CURRENT_LIST_DIR}/BlenderAddon/weather.py" "${pkg}/weather.py" COPYONLY)
 configure_file("${CMAKE_CURRENT_LIST_DIR}/BlenderAddon/panel.py" "${pkg}/panel.py" COPYONLY)
 configure_file("${CMAKE_CURRENT_LIST_DIR}/BlenderAddon/intro.py" "${pkg}/intro.py" COPYONLY)
 configure_file("${CMAKE_CURRENT_LIST_DIR}/BlenderAddon/clips.py" "${pkg}/clips.py" COPYONLY)
+configure_file("${CMAKE_CURRENT_LIST_DIR}/BlenderAddon/motion_keys.py" "${pkg}/motion_keys.py" COPYONLY)
 configure_file("${CMAKE_CURRENT_LIST_DIR}/BlenderAddon/scenery.py" "${pkg}/scenery.py" COPYONLY)
 configure_file("${CMAKE_CURRENT_LIST_DIR}/BlenderAddon/sources.py" "${pkg}/sources.py" COPYONLY)
 configure_file("${CMAKE_CURRENT_LIST_DIR}/BlenderAddon/preview.py" "${pkg}/preview.py" COPYONLY)
@@ -37,7 +45,7 @@ foreach(ext txt html)
     configure_file("${CMAKE_CURRENT_LIST_DIR}/GSSAR Quick Manual.${ext}" "${pkg}/GSSAR Quick Manual.${ext}" COPYONLY)
 endforeach()
 execute_process(COMMAND "${CMAKE_COMMAND}" -E tar cf "${out}/GSSAR-Blender.zip" --format=zip
-    gassar_pc/__init__.py gassar_pc/panel.py gassar_pc/particles.py gassar_pc/BlenderBridge.py gassar_pc/TrackBridge.py gassar_pc/TrackBuilder.py gassar_pc/CourseTools.py gassar_pc/NativeCourse.py gassar_pc/CourseTexture.py gassar_pc/Environment.py ${models}
-    gassar_pc/ClipWriter.py gassar_pc/CameraWriter.py gassar_pc/intro.py gassar_pc/clips.py gassar_pc/scenery.py gassar_pc/sources.py gassar_pc/measure.py gassar_pc/preview.py gassar_pc/tso.py gassar_pc/missions.py gassar_pc/grandprix.py gassar_pc/objects.json gassar_pc/sections.py gassar_pc/tracks.py gassar_pc/fullmap.py gassar_pc/OriginalMissions.dat gassar_pc/TsoFormat.py
+    gassar_pc/__init__.py gassar_pc/panel.py gassar_pc/skybox.py gassar_pc/weather.py gassar_pc/weather_view.py gassar_pc/particles.py gassar_pc/BlenderBridge.py gassar_pc/TrackBridge.py gassar_pc/TrackBuilder.py gassar_pc/CourseTools.py gassar_pc/NativeCourse.py gassar_pc/CourseTexture.py gassar_pc/Environment.py ${models}
+    gassar_pc/ClipWriter.py gassar_pc/CameraWriter.py gassar_pc/intro.py gassar_pc/clips.py gassar_pc/scenery.py gassar_pc/SurfaceMaps.py gassar_pc/material_preview.py gassar_pc/material_effects.py gassar_pc/material_motion.py gassar_pc/motion_keys.py gassar_pc/sources.py gassar_pc/measure.py gassar_pc/preview.py gassar_pc/tso.py gassar_pc/missions.py gassar_pc/grandprix.py gassar_pc/objects.json gassar_pc/sections.py gassar_pc/tracks.py gassar_pc/fullmap.py gassar_pc/OriginalMissions.dat gassar_pc/TsoFormat.py
     "gassar_pc/GSSAR Quick Manual.txt" "gassar_pc/GSSAR Quick Manual.html"
     WORKING_DIRECTORY "${out}/addon-package" COMMAND_ERROR_IS_FATAL ANY)

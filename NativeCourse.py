@@ -126,6 +126,17 @@ def manual_entries(markers,nodes,outgoing,width):
     return entries
 
 
+def atmosphere_mix(progress,zones):
+    mix={key:(0.,0) for key in ('fog','bloom','exposure','snow')}
+    for zone in zones:
+        begin,span,fade,keys=zone[:4]
+        offset=(progress-begin)%100
+        if offset>=span:continue
+        factor=min(1.,offset/fade,(span-offset)/fade) if fade else 1.
+        for key in keys:
+            if factor>mix[key][0]:mix[key]=(factor,zone[4] if len(zone)>4 else 1)
+    return mix
+
 def navigation(course):
     points=np.asarray(course['route'],float)
     count=len(points)
@@ -192,6 +203,13 @@ def navigation(course):
     b.put(68,'II',way,line)
     b.put(100,'6fIf',total,lo[1],lo[0],lo[2],hi[0],hi[2],0,hi[1])
     for pos in (132,148,164):b.put(pos,"I",name_hash("Default"))
+    weather=course.get('weather')
+    effects=(('fog','Mist'),('bloom','Radiance'),('exposure','Eclipse'))
+    if weather:
+        for slot,(key,label) in enumerate(effects):
+            if key in weather['zoned']:
+                for index in range(1,weather.get('count',1)+1):
+                    b.put(132+16*slot+4*index,'I',name_hash(label if index==1 else label+str(index)))
     incoming=[[] for _ in nodes]
     outgoing=[{} for _ in nodes]
     tables=[]
@@ -227,6 +245,22 @@ def navigation(course):
         b.put(w+112,'fI',distances[i],0x111000|int(physics[i]))
         b.put(w+124,'I4xI',len(edges),start)
         b.put(w+156,'III',255,255,255)
+        if weather:
+            progress=100*distances[i]/total
+            mix=atmosphere_mix(progress,weather['zones'])
+            for slot,(key,_) in enumerate(effects):
+                factor,index=mix[key]
+                level=round(255*factor)
+                weights=[255-level,0,0,0]
+                weights[index]+=level
+                b.put(w+156+4*slot,'4B',*weights)
+            if weather['snow'] is not None:
+                levels=weather['snow']
+                factor,index=mix['snow']
+                amount=levels[0]*(1-factor)+levels[index]*factor
+                flags=(0x111000|int(physics[i])) & ~0x800
+                b.put(w+116,'I',flags | (0x800 if amount>=1 else 0))
+                b.put(w+152,'f',amount)
         for k,(dst,(direction,tangent,side,size,refs)) in enumerate(edges.items()):
             if not k:b.put(w+16,'3f4x3f',*direction,*np.cross(side,tangent))
             link=start+k*160
@@ -339,7 +373,7 @@ def dds(block):
     return header+block
 
 
-def batches(course):
+def batches(course, effects=False):
     import hashlib
     seen=set()
     # Labels resolve to immutable DDS data for the duration of this export.
@@ -366,6 +400,11 @@ def batches(course):
             if blend and course.get('caster_pass'):continue
             indices=np.flatnonzero(mats==m)
             label=mesh['materials'][m]
+            effect=None
+            if effects and mesh.get('effects'):
+                effect=mesh['effects'][m]
+                if effect and blend:
+                    raise ValueError(f'{label}: GSSAR material effects require an opaque material')
             image=textures.get(label)
             if image:
                 if label not in decoded:
@@ -400,7 +439,7 @@ def batches(course):
                 if not np.isfinite(rows).all():raise ValueError('Non-finite mesh data in '+mesh['name'])
                 # Some imports contain coincident visible copies with different
                 # collision roles. Only collapse identical draws within this tree.
-                key=(rows.shape,hashlib.sha256(rows.tobytes()).digest(),color_key)
+                key=(rows.shape,hashlib.sha256(rows.tobytes()).digest(),color_key,tuple(effect or ()))
                 if key in seen:continue
                 seen.add(key)
                 if course.get('motion_slots') is not None:
@@ -409,8 +448,35 @@ def batches(course):
                     if mesh.get('skin'):
                         packed=np.frombuffer(bytes.fromhex(mesh['skin']['weights']),'u1').reshape(-1,8)
                         weights=packed[faces[ids][valid]].reshape(-1,8)
-                    yield rows,color,slots.index(int(m)) if int(m) in slots else 255,weights
+                    yield rows,color,slots.index(int(m)) if int(m) in slots else 255,weights,effect
+                elif effect:yield rows,color,effect
                 else:yield rows,color
+
+
+def apply_effect(cpu,material,effect):
+    # PC window glow and single-texture specular layers. The diffuse DDS stays intact.
+    kind,*params=effect
+    if cpu[material+100]:
+        raise ValueError('GSSAR material effects require opaque textures')
+    if kind=='GLOW':
+        shader,layers=0x10000a,[(1,1),(2,0x26)]
+        values=(4.,0.,*params)
+    elif kind=='GLOW_METAL':
+        # PC opaque emissive/specular layout: colour at 3, specular at 6, exponent at 9.
+        shader,layers=0x2020007,[(2,0x36),(4,0x96066)]
+        values=(4.,0.,1.,*params,.8)
+        cpu.put(material+68,'I',0xa6000)
+    elif kind=='METAL':
+        shader,layers=0x120003,[(4,0x66036)]
+        values=(4.,0.,1.,*params)
+    else:
+        raise ValueError('Unknown GSSAR material effect')
+    label=kind+'_%08x'%material
+    cpu.put(material+4,'4I',shader,name_hash(label),len(values),cpu.add(pack(f'{len(values)}f',*values),4))
+    cpu.put(material+124,'I',cpu.string(label))
+    for slot,code in layers:
+        cpu.put(material+20+4*slot,'I',1)
+        cpu.put(material+44+4*slot,'I',cpu.add(pack('I',code),4))
 
 
 def diffuse_material(cpu,gpu,color,resources,sky=False,tinted=False,blend=False):
@@ -500,7 +566,7 @@ def offset_casters(rows,distance):
     return shifted
 
 
-def add_daylight(cpu,tree,root,strength=1.):
+def add_daylight(cpu,tree,root,strength=1.,lamps=()):
     # PC type 3 lights are children of the common root. Each 64-byte
     # record ends in an animation index, intensity and linear RGB.
     children=[root]
@@ -513,9 +579,19 @@ def add_daylight(cpu,tree,root,strength=1.):
         children.append(cpu.add(pack('4h3I',0,-1,2 if i==1 else -1,0,name_hash(label),cpu.string(label),0),4))
         rotations.extend(np.array(quat)/np.linalg.norm(quat))
         lights.append(cpu.add(pack('IffI4f4I4f',3,0.,0.,0,0.,0.,0.,1.,int(i==1),i,0,0,power*strength,*tint)))
-    cpu.put(tree+8,'5I',3,cpu.pointers(children),cpu.add(pack('4f',0,0,0,1)*3),
-            cpu.add(pack('12f',*rotations)),cpu.add(pack('4f',1,1,1,1)*3))
-    cpu.put(tree+40,'2I',2,cpu.pointers(lights))
+    positions=bytearray(pack('4f',0,0,0,1)*3)
+    for pos,color,power,radius in lamps:
+        ix=len(children)
+        label=f'lampPost_{ix}'
+        cpu.put(children[-1]+4,'h',ix)
+        children.append(cpu.add(pack('4h3I',0,-1,-1,0,name_hash(label),cpu.string(label),0),4))
+        positions.extend(pack('4f',*pos,1))
+        rotations.extend((0,0,0,1))
+        lights.append(cpu.add(pack('IffI4f4I4f',5,radius,1/(.75*radius),1,0.,0.,0.,1.,0,ix,0,0,power,*color)))
+    count=len(children)
+    cpu.put(tree+8,'5I',count,cpu.pointers(children),cpu.add(positions),
+            cpu.add(pack(f'{4*count}f',*rotations)),cpu.add(pack('4f',1,1,1,1)*count))
+    cpu.put(tree+40,'2I',len(lights),cpu.pointers(lights))
 
 
 
@@ -599,7 +675,7 @@ def local_casters(course):
 def motion_name(index):
     return f'GSSAR_prop_{index:04d}'
 
-def animation(cpu,n,count,streams,scalar_count,uv=0):
+def animation(cpu,n,count,streams,scalar_count,uv=0,step_uv=()):
     # Type 1 uses a cubic per component and interval. A linear segment for
     # every frame reproduces Blender's evaluated curves at the PC sample rate.
     masks=[0]*(((count+uv)*4+scalar_count+31)//32)
@@ -615,7 +691,9 @@ def animation(cpu,n,count,streams,scalar_count,uv=0):
         directory.extend(keys)
         coeff=np.zeros((*values.shape,4),dtype='<f4')
         coeff[:,:,3]=values
-        coeff[:-1,:,2]=np.diff(values,axis=0)
+        # Hold sheet offsets until the next sample to avoid sliding between cells.
+        if bit<4*count or bit%4 or bit//4-count not in step_uv:
+            coeff[:-1,:,2]=np.diff(values,axis=0)
         data.extend(coeff.tobytes())
     header=pack('6I',1,n,count,uv,scalar_count,0)+bytes(count*8)
     ptr=cpu.add(header+pack(str(len(masks))+'I',*masks)+directory)
@@ -720,7 +798,7 @@ def write_motion(cpu,tree,prop,boxes=()):
             if uv_count:
                 cpu.put(tree+28,'I',uv_count)
                 cpu.put(tree+72,'I',cpu.add(uv[0].tobytes()))
-        ptr=animation(cpu,n,count,streams,0,uv_count)
+        ptr=animation(cpu,n,count,streams,0,uv_count,prop.get('step_uv',()))
         entries.extend(pack('3I',ptr,cpu.string(name),name_hash(name)))
     cpu.put(tree+76,'2I',len(clips),cpu.add(entries,4))
 
@@ -768,20 +846,23 @@ def write_tree(cpu,gpu,resources,course,sky,shadow=False,motion=None):
         prop=course['meshes'][0]
         boxes=attach_boxes(cpu,tree,branch,prop,motion) if prop.get('moving_box') else ()
         write_motion(cpu,tree,prop,boxes)
-    elif not sky and not shadow and course.get('daylight'):add_daylight(cpu,tree,branch,course.get('daylight_strength',1.))
+    elif not sky and not shadow and (course.get('daylight') or course.get('track_lamps')):
+        add_daylight(cpu,tree,branch,course.get('daylight_strength',1.) if course.get('daylight') else 0.,course.get('track_lamps',()))
     mesh=cpu.add(bytes(48))
     cpu.put(branch+20,'I',mesh)
     declaration=b''.join(pack('HH4B',*el) for el in
         [(0,0,2,0,0,0),(0,12,16,0,3,0),(0,20,4,0,10,0),(0,24,15,0,5,0),(255,0,17,0,0,0)])
     primitives=[]
     bounds=[]
-    draws=local_casters(course) if shadow and course.get('local_shadows') else batches(course)
+    draws=local_casters(course) if shadow and course.get('local_shadows') else batches(course,effects=not sky and not shadow)
     skin=course['meshes'][0].get('skin') if motion is not None else None
     if skin:
         declaration=declaration[:-8]+pack('HH4B',0,28,8,0,1,0)+pack('HH4B',0,32,5,0,2,0)+declaration[-8:]
     if motion is not None:
-        draws=batches(dict(course,motion_slots=course['meshes'][0].get('uv_slots',[])))
+        draws=batches(dict(course,motion_slots=course['meshes'][0].get('uv_slots',[])),effects=True)
     for rows,color,*slot in draws:
+        effect=slot.pop() if slot else None
+        if skin and effect:raise ValueError('Surface effects require a rigid mesh')
         if shadow and course.get('shadow_grid') and color[84:88]!=b'DXT3':
             rows=cluster_caster(rows,course['shadow_grid'])
         if shadow:rows=offset_casters(rows,course.get('shadow_offset',0))
@@ -789,7 +870,13 @@ def write_tree(cpu,gpu,resources,course,sky,shadow=False,motion=None):
         # header before the declaration so those writes cannot touch an OBB.
         p=cpu.add(bytes(168))
         env=isinstance(color,str)
-        if env:
+        mapped=effect and effect[0]=='MAPS'
+        if effect and effect[0]=='GLASS':
+            from .SurfaceMaps import glass
+            stream=cpu.add(bytes(STREAM_SIZE),4)
+            indices=gpu.add(np.arange(len(rows),dtype='<u2').tobytes())
+            material=glass(cpu,gpu,resources,color,rows,stream,effect[1])
+        elif env:
             from .Environment import write
             stream=cpu.add(bytes(STREAM_SIZE),4)
             indices=gpu.add(np.arange(len(rows),dtype='<u2').tobytes())
@@ -798,13 +885,21 @@ def write_tree(cpu,gpu,resources,course,sky,shadow=False,motion=None):
             stream,indices,material=caster_stream(cpu,gpu,resources,rows,color)
         else:
             stream=cpu.add(bytes(STREAM_SIZE),4)
-            decl=cpu.add(declaration,4)
+            if mapped:
+                from .SurfaceMaps import tangent_stream,bind
+                layout=declaration[:16]+b''.join(pack('HH4B',*el) for el in
+                    [(0,20,16,0,6,0),(0,28,4,0,10,0),(0,32,15,0,5,0)])+declaration[-8:]
+            else:layout=declaration
+            decl=cpu.add(layout,4)
             indices=gpu.add(np.arange(len(rows),dtype='<u2').tobytes())
             data=vertex_bytes(rows)
+            if mapped:data=tangent_stream(data,rows)
             if skin:
                 data=np.hstack((np.frombuffer(data,'u1').reshape(-1,28),slot[1])).tobytes()
-            cpu.put(stream,'10I',decl,0,0,36 if skin else 28,len(rows),gpu.add(data),0,0,0,539 if skin else 27)
+            cpu.put(stream,'10I',decl,0,0,36 if skin or mapped else 28,len(rows),gpu.add(data),0,0,0,539 if skin else 31 if mapped else 27)
             material=diffuse_material(cpu,gpu,color,resources,sky,rows.shape[1]>=11,rows.shape[1]==12)
+            if mapped:bind(cpu,gpu,resources,material,effect,course["textures"])
+            elif effect:apply_effect(cpu,material,effect)
         primitives.append(p)
         xyz=rows[:,:3]
         lo,hi=xyz.min(0),xyz.max(0)
@@ -816,16 +911,40 @@ def write_tree(cpu,gpu,resources,course,sky,shadow=False,motion=None):
         cpu.put(p+64,'8f',*extent,radius,*center,radius)
         cpu[p+96:p+128]=bytes([255])*8+bytes(2)+bytes([255])*22
         if slot:cpu[p+96]=slot[0]
-        cpu.put(p+128,"II",0xe5e8ee5f,0xf277fa5b)
+        animated_uv=slot and slot[0]!=255
+        if animated_uv:
+            cpu[p+106]=0
+            table=struct.unpack_from('<I',cpu,material+120)[0]
+            binding=struct.unpack_from('<I',cpu,table)[0]
+            cpu.put(binding,'I',0x95)
+        cpu.put(p+128,"II",49118037 if animated_uv else 0xe5e8ee5f,0xf277fa5b)
         if shadow and color[84:88]!=b'DXT3':
             cpu[p+96:p+128]=bytes([255])*32
             cpu.put(p+128,'II',3175731469,3888415210)
         cpu.put(p+136,'8I',material,len(rows),indices,0,stream,0xaa,1 if shadow or skin else 2,0xffffffff)
+        if mapped:
+            spec=len(effect)==4
+            cpu.put(p+104,'II',16711680,65280 if spec else 4294967040)
+            cpu.put(p+132,'I',2225399730 if spec else 163947059)
+            cpu.put(p+160,'I',3)
+            if animated_uv:
+                # Restore the animated coordinate selector after writing the tangent layout.
+                cpu[p+106]=0
         if skin:
             cpu.put(p+128,'II',3857247839,4067949147)
             cpu.put(material+4,'I',0x20012)
             cpu.put(material+68,'I',0)
         if env:
+            if color=='POOL' and motion is not None:
+                # Local UV matrices 0 and 1 drive the two PC pool normal layers.
+                cpu[p+96:p+98]=bytes((0,1))
+                cpu[p+104:p+110]=bytes((0,0,0,0,1,1))
+            elif color=='POOL' and course.get('track_lamps'):
+                # Both static ripple samplers read UV0 in the local light pass.
+                cpu[p+107:p+109]=bytes(2)
+            if course.get('track_lamps') and course['environment'][color]['flags']==0x801af:
+                # Ocean shader texture coordinates used by the point light pass.
+                cpu[p+104:p+116]=bytes.fromhex('0000ff010100010201010302')
             cpu.put(p+128,'II',*course['environment'][color]['keys'])
             cpu.put(p+156,'II',170 if sky else 120,4 if sky else 2)
     if not primitives:raise ValueError('Add at least one visible mesh with nonzero area')
@@ -835,6 +954,90 @@ def write_tree(cpu,gpu,resources,course,sky,shadow=False,motion=None):
             0,mesh+40,table,cpu.string(name))
     if skin:write_skin(cpu,tree,branch,mesh,skin)
     return tree
+
+
+def reflection_brightness(gpu,offset,ev):
+    """Adjust both RGB565 endpoints across all mip levels in the private reflection stream."""
+    if not ev:return
+    fmt=gpu[offset+84:offset+88]
+    if fmt not in (b'DXT1',b'DXT3'):raise ValueError('Reflections need BC1 or BC2 textures')
+    h,w,_,_,levels=struct.unpack_from('<5I',gpu,offset+12)
+    stride=8 if fmt==b'DXT1' else 16
+    count=sum(((max(1,h>>i)+3)//4)*((max(1,w>>i)+3)//4) for i in range(max(levels,1)))
+    endpoints=np.ndarray((count,2),dtype='<u2',buffer=gpu,offset=offset+128+stride-8,strides=(stride,2))
+    lut=np.arange(65536,dtype=np.uint32)
+    result=np.zeros_like(lut)
+    for shift,mask in ((11,31),(5,63),(0,31)):
+        v=((lut>>shift)&mask)/mask
+        linear=np.where(v<=.04045,v/12.92,((v+.055)/1.055)**2.4)*2**ev
+        srgb=np.where(linear<=.0031308,12.92*linear,1.055*linear**(1/2.4)-.055)
+        result|=np.rint(np.minimum(srgb,1)*mask).astype(np.uint32)<<shift
+    scaled=result[endpoints]
+    if stride==8:
+        # Keep BC1 palette mode, including opaque blocks collapsed by clipping.
+        four=endpoints[:,0]>endpoints[:,1]
+        swap=((scaled[:,0]<scaled[:,1])&four) | ((scaled[:,0]>scaled[:,1])&~four)
+        if swap.any():
+            scaled[swap]=scaled[swap,::-1]
+            indices=np.ndarray((count,),dtype='<u4',buffer=gpu,offset=offset+132,strides=(8,))
+            indices[swap&four]^=0x55555555
+            v=indices[swap&~four]
+            indices[swap&~four]=v^((~v>>1)&0x55555555)
+        equal=four&(scaled[:,0]==scaled[:,1])
+        scaled[equal,0]=np.maximum(scaled[equal,0],1)
+        scaled[equal,1]=scaled[equal,0]-1
+    endpoints[:]=scaled
+
+
+def reflection_forest(course):
+    """Build the PC reflection pass from local sky geometry, independent of track lights."""
+    from .CourseTexture import add_cloud_sky
+    sky=dict(meshes=[m for m in course['meshes'] if m['role']=='SKY' and
+                     not m.get('environment') and not m.get('motion')],
+             textures=dict(course.get('textures',{})),night=course.get('night',False),
+             sky_ev=course.get('sky_ev',0.))
+    if not sky['meshes']:add_cloud_sky(sky)
+    for i,mesh in enumerate(sky['meshes']):
+        radius=mesh.get('dome_radius')
+        if radius and course.get('reflection_radius',radius)!=radius:
+            scale=course['reflection_radius']/radius
+            sky['meshes'][i]=dict(mesh,vertices=np.asarray(mesh['vertices'])*scale)
+    mode=course.get('reflection_mode','SELECTED')
+    for mesh in course['meshes']:
+        if mode=='SKY' or mesh['role']=='SKY':continue
+        if mode=='SELECTED' and not mesh.get('reflect'):continue
+        if mesh['role'] in ('RESET','COLLISION','WALL_COLLISION','IGNORE','SHADOW_ONLY','OCEAN','POOL') or any(
+                mesh.get(k) for k in ('motion','skin','environment','blend_slots','moving_box')):
+            if mode=='FULL':continue
+            raise ValueError(mesh['name']+': reflections require static opaque geometry')
+        sky['meshes'].append(dict(mesh,effects=None))
+    capacity=sum(len(m['materials']) for m in sky['meshes'])
+    cpu,gpu=Block(40+4*capacity),Block(16)
+    group=cpu.add(bytes(12),4)
+    resources={}
+    tree=write_tree(cpu,gpu,resources,sky,False)
+    cpu.put(group,'3I',name_hash('g_common'),1,cpu.pointers([name_hash(TREE_NAME)]))
+    cpu.put(0,'10I',1,36,len(resources),40,1,group,0,40,0,tree)
+    cpu.put(40,str(len(resources))+'I',*resources.values())
+    def u(pos):return struct.unpack_from('<I',cpu,pos)[0]
+    mesh=u(u(u(tree+12))+20)
+    for resource in resources.values():
+        reflection_brightness(gpu,u(resource+8),course.get('reflection_ev',0.))
+    # The reflection pass uses the plain one-layer material and a 28-byte stream.
+    for i in range(u(mesh+16)):
+        prim=u(u(mesh+20)+4*i)
+        mat=u(prim+136)
+        cpu.put(prim+156,'2I',170,0)
+        cpu.put(mat+4,'3I',0x12,499559659,2)
+        cpu.put(mat+68,'I',0)
+        cpu.put(mat+100,'I',1)
+        cpu.put(u(mat+44),'I',0x2001)
+        image=u(u(u(u(mat+120))+4)+8)
+        if gpu[image:image+4]!=b'DDS ' or u(u(prim+152)+12)!=28:
+            raise ValueError('Invalid reflection texture or vertex stream')
+    cpu.extend(bytes(-len(cpu)%4096))
+    gpu.extend(bytes(-len(gpu)%4096))
+    return cpu,gpu
 
 
 def caster_forest(course):
@@ -899,6 +1102,8 @@ def particle_tree(cpu,gpu,resources,course,p,index):
 
 def forest(course):
     capacity=sum(len(m['materials']) for m in course['meshes'])
+    capacity+=sum(e[0]=='GLASS' for mesh in course['meshes'] for e in mesh.get('effects') or () if e)
+    capacity+=sum(len(e)-2 for mesh in course['meshes'] for e in mesh.get('effects') or () if e and e[0]=='MAPS')
     capacity+=sum(len(p['bindings']) for p in course.get('environment',{}).values())
     has_sky=any(m['role']=='SKY' for m in course['meshes'])
     animated=[m for m in course['meshes'] if m.get('motion')]
@@ -915,7 +1120,8 @@ def forest(course):
         subset=[m for m in course['meshes'] if (m['role']=='SKY')==bool(sky) and not m.get('motion')]
         if not sky and animated and not any(m['role'] not in ('COLLISION','WALL_COLLISION','RESET') for m in subset):
             tree,branch=static_tree(cpu,TREE_NAME,False)
-            if course.get('daylight'):add_daylight(cpu,tree,branch,course.get('daylight_strength',1.))
+            if (course.get('daylight') or course.get('track_lamps')):
+                add_daylight(cpu,tree,branch,course.get('daylight_strength',1.) if course.get('daylight') else 0.,course.get('track_lamps',()))
             roots.append(tree)
         else:roots.append(write_tree(cpu,gpu,resources,dict(course,meshes=subset),sky))
     common=[name_hash(TREE_NAME)]
@@ -1202,7 +1408,7 @@ def stock_items(source,objects,library,gpu,hazards):
     return append_items(library,gpu,cpu,page),logic
 
 
-def append_items(library,gpu,cpu,streams):
+def append_items(library,gpu,cpu,streams,label='item.Forest'):
     # Rebuild the table so all names remain after the final CPU page.
     count,_,end=struct.unpack_from('<3I',library)
     result=Block(4+16*(count+1))
@@ -1213,7 +1419,7 @@ def append_items(library,gpu,cpu,streams):
     for i in range(count):
         key,name,pos,stream=struct.unpack_from('<4I',library,4+16*i)
         result.put(4+16*i,'4I',key,result.string(library[name:library.index(0,name)].decode()),base+pos-first,stream)
-    result.put(4+16*count,'4I',name_hash('item.Forest'),result.string('item.Forest'),item,len(gpu))
+    result.put(4+16*count,'4I',name_hash(label),result.string(label),item,len(gpu))
     gpu.extend(streams)
 
     return result
@@ -1228,6 +1434,8 @@ def checked_assets(course):
     objects=course.get('race_objects') or []
     if objects or hazards:
         library,logic=race_data(course.get('item_source'),objects,library,gpu,hazards)
+    if course.get('sky_reflections'):
+        library=append_items(library,gpu,*reflection_forest(course),label='envmap.Forest')
     expected=len(objects)+len(hazards)
     if struct.unpack_from('<6I',logic,4)!=(65538,0,expected,32,32,32) or len(logic)!=32+80*expected:
         raise ValueError('Custom track LOGC does not match the race object count')
@@ -1276,6 +1484,7 @@ def lighting_pair(course):
         sample[:,:29]=[.21255,.10442,-.05052,-.03285,-.0123,-.09702,.00044,.03174,.02529,
                        .16339,.07723,-.04715,-.03218,-.02409,-.0908,.00467,.02738,.02896,
                        .15149,.09156,-.04192,-.03186,-.0312,-.08354,.00031,.01833,.01436,.20512,.10874]
+    ambient=sample[:,[0,9,18]].copy()
     def xyz(pos):return np.array(struct.unpack_from('<3f',nav,pos))
     for i in range(count):
         w=start+176*i
@@ -1285,6 +1494,12 @@ def lighting_pair(course):
         right*=max(.5,1.-3./length)
         center=xyz(w)+3*xyz(w+32)
         sample[:,32:35]=[center,center-right,center+right]
+        if course.get('track_lamps'):
+            sample[:,[0,9,18]]=ambient
+            for pos,color,power,radius in course['track_lamps']:
+                distance=np.linalg.norm(sample[:,32:35]-pos,axis=1)
+                weight=np.maximum(0.,1.-distance/radius)**2
+                sample[:,[0,9,18]]+=weight[:,None]*power*np.asarray(color)
         sh.put(8+i*8,'II',sh.add(sample.tobytes()),3)
     logic=pack('8I',name_hash(''),65538,0,0,32,32,32,0)
     cpu=chunk(b'SH01',sh)+chunk(b'FORE',bytes(4))+chunk(b'LOGC',logic,(16,20,24))
@@ -1300,6 +1515,9 @@ def save_pair(path,course,collision,lighting=False):
         light_cpu,light_gpu=lighting_pair(course)
         prefix=path.stem+'_PCRT_SH_Data'
         files.extend([(path.with_name(prefix+'.zig'),light_gpu),(path.with_name(prefix+'.zif'),light_cpu)])
+    if 'weather' in course:
+        import json
+        files.append((path.with_suffix('.atmosphere.json'),json.dumps(course['weather']['settings'],indent=2,allow_nan=False).encode()))
     files.extend([(path.with_suffix('.zig'),gpu),(path,cpu)])
     for target,_ in files:
         if target.exists():raise FileExistsError(f'{target.name} exists. Choose a new folder.')
@@ -1370,7 +1588,10 @@ def check_forest(library,gpu):
 def check_tree(cpu,gpu,u,tree,bindings,sky,idx=-1):
     if u(tree+4)!=name_hash(motion_name(idx) if idx>=0 else SKY_NAME if sky else TREE_NAME):raise ValueError('Unexpected root')
     if u(tree+40):
-        if sky or u(tree+40)!=2 or u(tree+8)!=3:raise ValueError('Incomplete daylight rig')
+        if sky or u(tree+40)<2 or u(tree+8)!=u(tree+40)+1:raise ValueError('Incomplete daylight rig')
+        for i in range(2,u(tree+40)):
+            light=u(u(tree+44)+4*i)
+            if u(light)!=5 or u(light+36)!=i+1:raise ValueError('Invalid track light branch')
         for i in range(2):
             light=u(u(tree+44)+4*i)
             if u(light)!=3 or u(light+36)!=i+1 or u(light+32)!=1-i:raise ValueError('Invalid daylight branch')
@@ -1383,13 +1604,24 @@ def check_tree(cpu,gpu,u,tree,bindings,sky,idx=-1):
     for i in range(u(mesh+16)):
         prim=u(u(mesh+20)+4*i)
         mat=u(prim+136)
-        special={0x1ab:(36,3),0x801af:(40,5),0x12:(24,1)}.get(u(mat+4))
+        glass=u(mat+4)==0x20a09cf
+        if glass:
+            parameter=u(mat+96)
+            if (not parameter or u(parameter)!=0 or u(mat+92)!=1 or u(mat+12)!=14
+                    or u(mat+100)!=2 or u(mat+116)!=2 or u(prim+160)!=2):
+                raise ValueError('Invalid glass material or dynamic parameter')
+            cube=u(u(mat+120)+4)
+            offset=u(u(cube+4)+8)
+            if (u(cube)!=1408 or gpu[offset+84:offset+88]!=b'DXT1' or
+                    offset+16592>len(gpu) or struct.unpack_from('<I',gpu,offset+112)[0]!=0xfe00):
+                raise ValueError('Incomplete glass reflection cubemap')
+        special={0x20a09cf:(24,2),0x1ab:(36,3),0x801af:(40,5),0x12:(24,1)}.get(u(mat+4))
         if special:
             stride,num=special
             stream=u(prim+152)
             n=u(stream+16)
             if stride==24 and u(mat+8)==0xab9352c4:stride=28
-            if (sky!=(stride in (24,28)) or u(mat+116)!=num or not u(mat+16) or
+            if (sky!=(stride in (24,28) and not glass) or u(mat+116)!=num or not u(mat+16) or
                 not u(mat+20) or not u(mat+44) or stream!=prim+168 or
                 u(stream)!=stream+STREAM_SIZE or u(stream+12)!=stride or
                 not n or n!=u(prim+140) or n%3 or u(stream+20)+n*stride>len(gpu) or
@@ -1408,7 +1640,40 @@ def check_tree(cpu,gpu,u,tree,bindings,sky,idx=-1):
         layer={0:0x26001,1:0x2001,2:0x2001}.get(mode)
         if not count or not table or u(table+4*(count-1))!=layer:
             raise ValueError(f'Primitive {i} has no valid diffuse shader layer')
-        if u(mat+116)!=1 or not u(mat+120) or u(mat+12)!=3 or not u(mat+16):
+        shader=u(mat+4)
+        floats=3
+        layers=()
+        mapped=shader in (0x32,0x100063)
+        if mapped:
+            spec=shader==0x100063
+            floats=4 if spec else 3
+            layers=((5,0x11),(4,0x36021)) if spec else ((5,0x11),)
+            if sky or u(prim+160)!=3 or u(u(prim+152)+36)!=31:
+                raise ValueError('Invalid mapped primitive')
+            for j,fmt in enumerate((b'DXT5',b'DXT1') if spec else (b'DXT5',),1):
+                binding=u(u(mat+120)+4*j)
+                offset=u(u(binding+4)+8)
+                if (binding in bindings or u(binding)!=(389 if j==1 else 517)
+                        or gpu[offset:offset+4]!=b'DDS ' or gpu[offset+84:offset+88]!=fmt):
+                    raise ValueError('Invalid surface map')
+                bindings.add(binding)
+                h,w=struct.unpack_from('<II',gpu,offset+12)
+                levels=max(w,h).bit_length()
+                size=sum(((max(1,w>>k)+3)//4)*((max(1,h>>k)+3)//4)*(16 if j==1 else 8) for k in range(levels))
+                if not w or not h or struct.unpack_from('<I',gpu,offset+28)[0]!=levels or offset+128+size>len(gpu):
+                    raise ValueError('Invalid surface map mip chain')
+        elif shader==0x10000a and not sky:
+            floats,layers=5,((1,1),(2,0x26))
+        elif shader==0x2020007:
+            floats,layers=11,((2,0x36),(4,0x96066))
+            if u(mat+68)!=0xa6000:raise ValueError('Invalid glow and metal parameters')
+        elif shader==0x120003:
+            floats,layers=7,((4,0x66036),)
+        for slot,code in layers:
+            ptr=u(mat+44+4*slot)
+            if mode or u(mat+20+4*slot)!=1 or not ptr or u(ptr)!=code:
+                raise ValueError(f'Primitive {i} has invalid effect layer {slot}')
+        if u(mat+116)!={0x32:2,0x100063:3}.get(shader,1) or not u(mat+120) or u(mat+12)!=floats or not u(mat+16):
             raise ValueError(f'Primitive {i} has incomplete shader bindings')
         texture=u(u(mat+120))
         if sky and (mode or u(texture)!=0x80 or u(mat+24)!=1 or u(u(mat+48))!=1):
@@ -1433,7 +1698,7 @@ def check_tree(cpu,gpu,u,tree,bindings,sky,idx=-1):
         n=u(stream+16)
         ix=u(prim+144)
         count=u(prim+140)
-        stride=36 if u(mesh+24) else 28
+        stride=36 if mapped or u(mesh+24) else 28
         if not n or not count or count%3 or u(stream+12)!=stride or u(stream+20)+n*stride>len(gpu):
             raise ValueError(f'Invalid vertex stream on primitive {i}')
         if ix+2*count>len(gpu) or np.frombuffer(gpu,'<u2',count,ix).max()>=n:

@@ -195,7 +195,7 @@ def mask_rows(mask,w,h):
         yield rows,np.clip(value,0,1)
 
 
-def image_dds(image,cutout=False,*,force_bc2=False,emission=None,power=0.,opacity=1.,layers=(),coverage=None):
+def image_dds(image,cutout=False,*,force_bc2=False,emission=None,power=0.,opacity=1.,layers=(),coverage=None,glow_gain=None):
     w,h=image.size
     if not w or not h:raise ValueError(f'Cannot read image {image.name}. Pack it or restore its file.')
     if w*h>16777216:raise ValueError(f'Reduce {image.name} to 4096 x 4096 or smaller')
@@ -228,6 +228,8 @@ def image_dds(image,cutout=False,*,force_bc2=False,emission=None,power=0.,opacit
             glow=sample[:,:,:3]*power
             rgb=rgba[rows,:,:3]
             rgb[:]=np.clip(.10*rgb+glow/(1+glow),0,1)
+    if glow_gain is not None:
+        rgba[:,:,:3]*=glow_gain
     return encode_rgba(rgba,cutout,force_bc2,image.name)
 
 
@@ -429,6 +431,16 @@ def add_cloud_sky(course):
         rgb=rgb+cloud[:,:,None]*[.024,.033,.059]
         stars=(rng.random((H,W))>.99955)*ramp(y*6)
         rgb+=stars[:,:,None]*[.36,.41,.56]
+    label='Generated night sky' if course.get('night') else 'Generated daylight sky'
+    # NativeCourse flips sky V in the stream. DDS row zero is north.
+    rgba=np.ones((H,W,4),'f')
+    rgba[:,:,:3]=rgb[::-1]*2.**course.get('sky_ev',0.)
+    append_sky(course,rgba,label)
+
+
+def append_sky(course,rgba,label):
+    from math import pi
+    while label in course['textures']:label+='_'
     U,V=80,36
     vertices=[];faces=[];uv=[]
     for j in range(V+1):
@@ -441,12 +453,7 @@ def add_cloud_sky(course):
        k=j*(U+1)+i
        faces.extend(((k,k+1,k+U+2),(k,k+U+2,k+U+1)))
 
-    label='Generated night sky' if course.get('night') else 'Generated daylight sky'
-    while label in course['textures']:label+='_'
-    # NativeCourse flips sky V in the stream. DDS row zero is north.
-    rgba=np.ones((H,W,4),'f')
-    rgba[:,:,:3]=rgb[::-1]*2.**course.get('sky_ev',0.)
     course['textures'][label]=encode_rgba(rgba,False,False,label).hex()
-    course['meshes'].append(dict(name=label,role='SKY',vertices=vertices,
+    course['meshes'].append(dict(name=label,role='SKY',dome_radius=3800.,vertices=vertices,
         triangles=faces,uv=np.asarray(uv)[faces].tolist(),materials=[label],
         material_indices=[0]*len(faces),solid_dxt1_blocks=['ffff000000000000']))

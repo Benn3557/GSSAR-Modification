@@ -1,7 +1,7 @@
 bl_info = {
     "name": "GSSAR PC ZIF / ZIG Export",
     "author": "GSSAR",
-    "version": (1, 49, 0),
+    "version": (1, 69, 2),
     "blender": (5, 3, 0),
     "location": "3D View > Sidebar > GSSAR Map, TSO, Grand Prix | File > Export",
     "description": "Export standalone PC courses, CPU race files and GSSAR projects",
@@ -16,7 +16,7 @@ import traceback
 import bpy
 from bpy.props import StringProperty
 from bpy_extras.io_utils import ExportHelper
-from . import BlenderBridge, panel, tso, missions, particles
+from . import material_effects, BlenderBridge, panel, tso, missions, particles, weather, skybox
 
 
 def project_root():
@@ -141,6 +141,9 @@ def menu_export(self, context):
 
 def register():
     bpy.utils.register_class(GASSAR_OT_export_pair)
+    material_effects.register()
+    weather.register()
+    skybox.register()
     particles.register()
     panel.register()
     tso.register()
@@ -153,5 +156,8 @@ def unregister():
     tso.unregister()
     panel.unregister()
     particles.unregister()
+    skybox.unregister()
+    weather.unregister()
+    material_effects.unregister()
     bpy.types.TOPBAR_MT_file_export.remove(menu_export)
     bpy.utils.unregister_class(GASSAR_OT_export_pair)

@@ -1,4 +1,4 @@
-﻿"""Custom course meshes, PC collision octrees and navigation for Gassar projects."""
+"""Custom course meshes, PC collision octrees and navigation for Gassar projects."""
 from collections import defaultdict
 import struct
 import numpy as np
@@ -665,6 +665,39 @@ def course_visibility(pair):
     pair.edits.append('PVD4: use the default visibility record throughout the circuit')
 
 
+def combined_gain(mat):
+    # The tangent-space shader has no verified emission layer.
+    if mat and mat.gssar_effect=='COMBINE' and mat.gssar_use_maps and mat.gssar_use_glow:
+        return tuple(1+v*mat.gssar_glow_strength/100 for v in mat.gssar_glow_color)
+
+
+def material_effect(name,textures):
+    import bpy
+    mat=bpy.data.materials.get(name) if name else None
+    kind=getattr(mat,'gssar_effect','NONE')
+    if kind=='COMBINE':
+        from .material_effects import layers
+        active=layers(mat)
+        if active=={'GLOW','METAL'}:
+            return ['GLOW_METAL',*(v*mat.gssar_glow_strength/100 for v in mat.gssar_glow_color),
+                    *mat.gssar_specular_color,mat.gssar_shininess]
+        if 'MAPS' in active:active.discard('GLOW')
+        if active=={'MAPS','METAL'}:
+            from .SurfaceMaps import collect
+            return collect(mat,textures,tuple(mat.gssar_specular_color))
+        kind=next(iter(active),'NONE')
+    if kind=='GLASS':
+        return ['GLASS',mat.gssar_reflection_strength]
+    if kind=='MAPS':
+        from .SurfaceMaps import collect
+        return collect(mat,textures)
+    if kind=='GLOW':
+        return [kind,*(v*mat.gssar_glow_strength/100 for v in mat.gssar_glow_color)]
+    if kind=='METAL':
+        return [kind,*mat.gssar_specular_color,mat.gssar_shininess]
+    return None
+
+
 def solid_block(material,role):
     # DXT1 constant RGB565 endpoint, selector zero for every pixel.
     rgb={'ROAD':(.16,.16,.18),'WALL':(.8,.3,.04)}.get(role,(.5,.5,.5))
@@ -675,6 +708,8 @@ def solid_block(material,role):
             else:from CourseTexture import surface_color
             _,color=surface_color(material)
             if color is not None:rgb=color
+    gain=combined_gain(material)
+    if gain is not None:rgb=np.multiply(rgb,gain)
     linear=np.clip(rgb,0,1)
     srgb=np.where(linear<=.0031308,12.92*linear,1.055*linear**(1/2.4)-.055)
     r,g,b=np.rint(srgb*[31,63,31]).astype(int)
@@ -1351,6 +1386,30 @@ def drift_settings(scene,course):
     else:course['cpu_drift_angle']=scene.gassar_cpu_drift_angle
 
 
+def spot_point(context,obj):
+    """Fit one PC point to the centre and width of a Blender spot footprint."""
+    from mathutils import Vector
+    graph=context.evaluated_depsgraph_get()
+    light=obj.evaluated_get(graph)
+    data=light.data
+    origin=light.matrix_world.translation
+    axis=light.matrix_world.to_quaternion() @ Vector((0,0,-1))
+    limit=data.cutoff_distance
+    hit,target,normal,_,surface,_=context.scene.ray_cast(graph,origin,axis,distance=limit)
+    if not hit:
+        raise ValueError(f'{obj.name}: Spot misses the scene within {limit:.1f} units. Check aim and light reach.')
+    distance=(target-origin).length
+    if distance<.1:
+        raise ValueError(f'{obj.name}: Spot touches {surface.name}. Move it clear of the fixture.')
+    if normal.dot(axis)>0:normal.negate()
+    # A softer cone has a smaller bright core. Bound wide cones by light reach.
+    half=min(float(data.spot_size)*.5,1.55)
+    width=min(limit,distance*np.tan(half)*(1-.35*data.spot_blend))
+    lift=min(6.,width*.28,distance*.75)
+    radius=min(limit,max(.1,float(np.hypot(width,lift))))
+    return target+normal*lift,radius,surface.name
+
+
 def collect_course(context,route_only=False,collision_mode=None):
     """Portable source archive. No native libraries or source buffers required."""
     import bpy
@@ -1372,7 +1431,7 @@ def collect_course(context,route_only=False,collision_mode=None):
     main,resampled=prepare_route(game_coords(points),scene.gassar_auto_route,notes)
     if not resampled and len(points)>600 and length/len(points)<6:
         notes.append(f'Dense route ({len(points)} waypoints, {length/len(points):.2f} units apart). Run Auto Space Waypoints after scaling.')
-    from . import scenery
+    from . import scenery,material_motion as mm
     motion,shots=({},[]) if route_only else scenery.bake(context)
     fixed=scenery.fixed_geometry(context)
     if fixed and not scene.gassar_route_collision:
@@ -1467,19 +1526,54 @@ def collect_course(context,route_only=False,collision_mode=None):
                     coverage=image_mask(shader.inputs['Alpha'],info['texture']) if shader else None
                     if coverage==(image,'Alpha'):coverage=None
                     if coverage:notes.append(name+' baked opacity from '+coverage[0].name+' ('+coverage[1]+')')
-                    key=(image,uses_cutout(material,image),emission,power,scale,layers,coverage)
-                    if key not in encoded:encoded[key]=image_dds(*key[:2],emission=emission,power=power,opacity=scale,layers=layers,coverage=coverage).hex()
+                    if mm.animated(material) and (emission or layers or coverage or scale<1):
+                        raise ValueError(name+': use an opaque base without extra layers for animated glow')
+                    gain=combined_gain(material)
+                    if gain:notes.append(name+' baked glow tint into the normal-mapped surface')
+                    key=(image,uses_cutout(material,image),emission,power,scale,layers,coverage,gain)
+                    if key not in encoded:encoded[key]=image_dds(*key[:2],emission=emission,power=power,opacity=scale,layers=layers,coverage=coverage,glow_gain=gain).hex()
                     textures[name]=encoded[key]
         if role not in ('COLLISION','WALL_COLLISION','RESET','SKY'):
             tints=CourseTools.bake_finish(xyz,faces,mats,names,shading,tints)
         # A vertex-only material already contains its whole color in the tint.
         colors=['ffff000000000000' if i in neutral else solid_block(bpy.data.materials.get(name) if name else None,role).hex()
                 for i,name in enumerate(names or [''])]
-        meshes.append(dict(name=obj.name,role=role,cast_shadow=obj.visible_shadow,corner_normals=shading[0].tobytes().hex() if shading else None,tints=None if tints is None else tints.tobytes().hex(),vertices=xyz.tolist(),triangles=faces.tolist(),
+        meshes.append(dict(name=obj.name,role=role,reflect=obj.gssar_reflect,cast_shadow=obj.visible_shadow,corner_normals=shading[0].tobytes().hex() if shading else None,tints=None if tints is None else tints.tobytes().hex(),vertices=xyz.tolist(),triangles=faces.tolist(),
                            alpha=alpha.tobytes().hex() if alpha is not None else None,blend_slots=list(opacity),
                            uv=None if uv is None else uv.tolist(),material_indices=mats.tolist(),
                            materials=names or [''],solid_dxt1_blocks=colors))
+        if role not in ('SKY','COLLISION','WALL_COLLISION','RESET'):
+            effects=[material_effect(label,textures) for label in names]
+            if motion.get(obj.name,{}).get('skin') and any(effects):
+                raise ValueError(obj.name+': surface effects require a rigid mesh')
+            if any(effects):
+                meshes[-1]['effects']=effects
+        mode=getattr(obj,'gssar_road_shadow','FULL')
+        if (scene.gassar_native_shadows and not route_only and mode!='FULL' and role in GROUND_PRESETS
+                and obj.visible_shadow and obj.name not in motion):
+            road_proxy=road_shadow_geometry(xyz,faces,mode,obj.gssar_road_recess)
+            meshes[-1]['cast_shadow']=False
+            if road_proxy is not None:
+                manual_casters.append(road_proxy)
+                notes.append(f'{obj.name}: {len(road_proxy[1])} road shadow triangles')
+            else:notes.append(f'{obj.name}: no matching shadow faces. Receives shadows only.')
         if obj.name in motion:
+            if any(e and e[0]=='GLASS' for e in meshes[-1].get('effects',())):
+                raise ValueError(obj.name+': separate static glass from animated scenery')
+            item=motion[obj.name]
+            for channel,index in enumerate(item.get('uv_slots',[])):
+                mat=obj.data.materials[index]
+                if mm.animated(mat) or mm.uv_mode(mat)=='FRAMES':
+                    item.setdefault('step_uv',[]).append(channel)
+                if mm.animated(mat):
+                    mm.bake_glow(mat,meshes[-1],item,index,channel,textures,notes)
+                elif mm.uv_mode(mat)=='FRAMES':
+                    cols,rows=mm.grid(mat)
+                    for tri,slot in zip(meshes[-1]['uv'],meshes[-1]['material_indices']):
+                        if slot==index:
+                            for corner in tri:
+                                corner[0]/=cols
+                                corner[1]/=rows
             meshes[-1].update(motion[obj.name],cast_shadow=False)
             if motion[obj.name].get('collision_mode')=='PLATFORM':
                 clips=motion[obj.name].get('clips') or [motion[obj.name]]
@@ -1581,12 +1675,31 @@ def collect_course(context,route_only=False,collision_mode=None):
         course['local_shadows']=scene.gassar_local_shadows
         course['daylight']=True
         if scene.gassar_bake_shadow:notes.append('Native shadows enabled. Skipped vertex shadow bake to avoid doubled shading.')
+    lamps=[]
+    for obj in scene.objects:
+        if obj.type!='LIGHT' or not obj.gssar_track_light or obj.hide_render:continue
+        data=obj.data
+        if data.type not in {'POINT','SPOT'} or data.energy<=0:continue
+        if data.cutoff_distance<=0:raise ValueError(f'{obj.name} needs a positive light radius')
+        position,radius=obj.matrix_world.translation,data.cutoff_distance
+        if data.type=='SPOT':
+            position,radius,surface=spot_point(context,obj)
+            notes.append(f'{obj.name}: Spot approximated by a PC point on {surface}, reach {radius:.1f}')
+        lamps.append((game_coords(np.array(position)),tuple(data.color),data.energy/1000.,radius))
+    if lamps:course['track_lamps']=lamps
     course['daylight_strength']=scene.gassar_daylight_strength
     course['sky_ev']=scene.gassar_sky_ev
     course['night']=scene.gassar_night
+    course['sky_reflections']=scene.gssar_sky_reflections
+    course['reflection_ev']=scene.gssar_reflection_ev
+    course['reflection_mode']=scene.gssar_reflection_mode
+    course['reflection_radius']=scene.gssar_reflection_radius
     from .Environment import collect,remove_water_copies
     remove_water_copies(course)
-    if scene.gassar_cloud_sky and not scene.gassar_sea_sky and not (scene.gassar_night and scene.gassar_dark_project):
+    if scene.gssar_sky_source!='AUTO':
+        from . import skybox
+        skybox.export(scene,course)
+    elif scene.gassar_cloud_sky and not scene.gassar_sea_sky:
         from .CourseTexture import add_cloud_sky
         add_cloud_sky(course)
     if scene.gassar_clean_roads:clean_road_draws(course)
@@ -1603,7 +1716,7 @@ def collect_course(context,route_only=False,collision_mode=None):
             colors=np.frombuffer(bytes.fromhex(mesh['tints']),'u1').reshape(-1,3,3).copy()
             colors[mask]=np.rint(145+.35*colors[mask])
             mesh['tints']=colors.tobytes().hex()
-    if (motion and scene.gassar_native_shadows and not manual_casters and
+    if (scene.gassar_native_shadows and not manual_casters and
         not any(m.get('cast_shadow',True) and m['role'] not in ('SKY','COLLISION','WALL_COLLISION','RESET')
                 for m in course['meshes'])):
         course['native_shadows']=False
@@ -1619,6 +1732,9 @@ def collect_course(context,route_only=False,collision_mode=None):
     collect(course,scene)
     from . import particles
     particles.collect(course,scene)
+    if hasattr(scene,"gssar_weather"):
+        from . import weather
+        weather.collect(course,scene)
     if shots:course['intro_shots']=shots
     angle=getattr(scene,'gassar_wall_angle',0.)
     if angle and not wide:
@@ -1986,6 +2102,24 @@ def clean_road_draws(course):
         else:kept.append((m,area,bounds,samples,tree))
     course['meshes']=[m for m in course['meshes'] if id(m) not in skip]
 
+
+def road_shadow_geometry(xyz,faces,mode,recess):
+    # Work in game coordinates (Y up). Never move the rendered or collision mesh.
+    a,b,c=np.asarray(xyz)[faces].transpose(1,0,2)
+    normal=np.cross(b-a,c-a)
+    length=np.linalg.norm(normal,axis=1)
+    keep=np.abs(normal[:,1])<.5*length
+    if mode=='DECK':
+        keep |= normal[:,1]>=.5*length
+    elif mode!='SIDES':raise ValueError('Unknown road shadow mode')
+    selected=faces[keep & (length>1e-8)]
+    if not len(selected):return None
+    ids,indices=np.unique(selected,return_inverse=True)
+    points=np.array(xyz[ids],dtype=float,copy=True)
+    points[:,1]-=recess
+    indices=indices.reshape(-1,3)
+    # Open walls have no back faces. Retain the silhouette from either direction.
+    return points,np.vstack((indices,indices[:,::-1]))
 
 def shadow_proxy(course,manual=(),automatic=True):
     # Build small inset hulls for solid connected parts only. A single hull

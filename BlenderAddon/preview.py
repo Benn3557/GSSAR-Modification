@@ -7,6 +7,10 @@ TAG='gassar_render_preview'
 
 
 def sky(scene,night,brightness):
+    custom=None
+    if scene.gssar_sky_source!='AUTO':
+        from .skybox import preview_image
+        custom=preview_image(scene)
     world=scene.world
     if not world or not world.get(TAG):
         if world:scene['gassar_previous_world']=world
@@ -23,6 +27,13 @@ def sky(scene,night,brightness):
         n=nodes.new('ShaderNode'+kind)
         n.location=(x,y)
         return n
+    if custom:
+        env=node('TexEnvironment',-200,0)
+        env.image=custom
+        bg=node('Background',100,0)
+        link(env.outputs['Color'],bg.inputs['Color'])
+        link(bg.outputs[0],node('OutputWorld',350,0).inputs['Surface'])
+        return
     coord=node('TexCoord',-1000,0).outputs['Normal']
     split=node('SeparateXYZ',-800,150)
     link(coord,split.inputs[0])
@@ -177,6 +188,7 @@ def sync(scene,remove=False):
         scene.collection.objects.link(sun)
         sun[TAG]=True
         sun.hide_select=True
+    if sun.data.type!='SUN':sun.data.type='SUN'
     sun.rotation_euler=(.48,-.52,-.35)
     sun.data.angle=.12
     sun.data.color=(.56,.69,1) if night else (1,.945,.84)
@@ -187,6 +199,7 @@ def sync(scene,remove=False):
         scene.collection.objects.link(fill)
         fill[TAG]='fill'
         fill.hide_select=True
+    if fill.data.type!='SUN':fill.data.type='SUN'
     fill.rotation_euler=(-.32,.42,0)
     fill.data.use_shadow=False
     fill.data.color=(.56,.72,1) if night else (.78,.89,1)
@@ -196,6 +209,18 @@ def sync(scene,remove=False):
 
 _stable_views={}
 _lighting_views={}
+_preview_modes={}
+_focus_clips={}
+
+
+def focus_view(context):
+    view=context.space_data
+    if view.clip_end>50000 and view.clip_start<50000:
+        _focus_clips.setdefault((context.scene.session_uid,view.as_pointer()),view.clip_end)
+        view.clip_end=50000
+    context.area.tag_redraw()
+
+
 _navigation_views={}
 _flat_views={}
 
@@ -281,6 +306,7 @@ class GASSAR_OT_preview_light(bpy.types.Operator):
     bl_label='Sync render preview'
     bl_description='Preview export settings with a Blender sky, sun and water. Existing lights stay active'
     bl_options={'REGISTER','UNDO'}
+    custom_sky:bpy.props.BoolProperty(default=False,options={"SKIP_SAVE"})
     remove:bpy.props.BoolProperty(default=False,options={'SKIP_SAVE'})
     stable:bpy.props.BoolProperty(default=False,options={'SKIP_SAVE'},description='Use Material Preview with improved depth precision and no Gassar sun shadows')
 
@@ -298,9 +324,20 @@ class GASSAR_OT_preview_light(bpy.types.Operator):
                     key=(context.scene.session_uid,view.as_pointer())
                     if self.remove and key in _lighting_views:
                         s=view.shading
+                        far=_focus_clips.pop(key,None)
+                        if far and view.clip_end==50000:view.clip_end=far
+                        mode=_preview_modes.pop(key,None)
+                        if mode and s.type=='MATERIAL':s.type=mode
                         (s.use_scene_world_render,s.use_scene_lights_render,
-                         s.use_scene_world,s.use_scene_lights)=_lighting_views.pop(key)
-        count=sync(context.scene,self.remove)
+                         s.use_scene_world,s.use_scene_lights,s.studiolight_background_alpha,
+                         s.studiolight_background_blur)=_lighting_views.pop(key)
+        try:count=sync(context.scene,self.remove)
+        except ValueError as exc:
+            self.report({'ERROR'},str(exc))
+            return {'CANCELLED'}
+        if self.custom_sky:
+            from . import weather_view
+            weather_view.stop(context.scene,context)
         if self.stable and not self.remove:
             for obj in context.scene.objects:
                 if obj.type=='LIGHT' and obj.get(TAG):obj.data.use_shadow=False
@@ -312,9 +349,18 @@ class GASSAR_OT_preview_light(bpy.types.Operator):
             s=view.shading
             _lighting_views.setdefault((context.scene.session_uid,view.as_pointer()),
                                        (s.use_scene_world_render,s.use_scene_lights_render,
-                                        s.use_scene_world,s.use_scene_lights))
+                                        s.use_scene_world,s.use_scene_lights,
+                                        s.studiolight_background_alpha,s.studiolight_background_blur))
+            if s.type in {'SOLID','WIREFRAME'} or (self.custom_sky and s.type!='MATERIAL'):
+                _preview_modes.setdefault((context.scene.session_uid,view.as_pointer()),s.type)
+                s.type='MATERIAL'
             s.use_scene_world=True
             s.use_scene_lights=True
             view.shading.use_scene_world_render=True
             view.shading.use_scene_lights_render=True
+            if context.scene.gssar_sky_source!='AUTO':
+                s.studiolight_background_alpha=1
+                s.studiolight_background_blur=0
+            context.area.tag_redraw()
+            if self.custom_sky:self.report({'INFO'},'Custom sky visible in Material Preview. Weather preview off')
         return {'FINISHED'}
